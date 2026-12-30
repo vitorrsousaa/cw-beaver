@@ -1,0 +1,14 @@
+[Unit]
+Description=Beaver: orchestrator for coding agents
+After=network.target
+
+[Service]
+ExecStart=__BEAVER_BIN__ serve
+WorkingDirectory=__BEAVER_HOME__
+Environment=PATH=__BEAVER_PATH__
+Restart=on-failure
+StandardOutput=append:__BEAVER_LOG__
+StandardError=append:__BEAVER_LOG__
+
+[Install]
+WantedBy=default.target

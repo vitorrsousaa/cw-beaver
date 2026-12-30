@@ -1,0 +1,46 @@
+# VPS mode: `beaver serve` plus a Postgres-backed registry. See README.md
+# ("VPS mode: Docker Compose") for build/run instructions, the env vars
+# below, and how to bind-mount the repositories beaver needs to reach.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: beaver
+      POSTGRES_PASSWORD: beaver
+      POSTGRES_DB: beaver
+    volumes:
+      - beaver-postgres:/var/lib/postgresql/data
+      - ./packaging/postgres/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U beaver -d beaver"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  beaver:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://beaver:beaver@postgres:5432/beaver
+      BEAVER_HOME: /data
+    ports:
+      - "7778:7778"
+    volumes:
+      - beaver-data:/data
+      # Claude Code's own login/config, so the `claude` CLI beaver starts is
+      # already authenticated. Log in once (see README.md) before starting
+      # this service, or `docker compose run --rm beaver claude auth login`.
+      - ~/.claude:/root/.claude
+      # The git repositories beaver serve manages: bind-mount the folder that
+      # holds them (or one mount per repository) so their path inside the
+      # container is stable, then add each one from the board's "Add
+      # project" dialog using that in-container path.
+      - ${BEAVER_PROJECTS_DIR:-./projects}:/projects
+
+volumes:
+  beaver-postgres:
+  beaver-data:

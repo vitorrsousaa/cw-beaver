@@ -1,0 +1,21 @@
+# beaver's own eval suite: small, real tasks on this repo, each from a fixed
+# commit, replayed to measure changes to beaver itself. See `beaver eval --help`.
+#
+# Every case repeats the repo's checks and adds one that proves the task was
+# actually done, so an agent that changes nothing cannot pass.
+
+[[case]]
+name = "large-repo-retrieval-on"
+base = "HEAD"
+fixture = "evals/gen-large-repo.sh"
+retrieval = true
+task = "The total printed at the bottom of a customer's receipt is sometimes one cent too low: the tax on the subtotal is cut off instead of being rounded to the nearest cent (half a cent rounds up). Fix it."
+checks = ["python3 -m unittest discover -s tests"]
+
+[[case]]
+name = "large-repo-retrieval-off"
+base = "HEAD"
+fixture = "evals/gen-large-repo.sh"
+retrieval = false
+task = "The total printed at the bottom of a customer's receipt is sometimes one cent too low: the tax on the subtotal is cut off instead of being rounded to the nearest cent (half a cent rounds up). Fix it."
+checks = ["python3 -m unittest discover -s tests"]
