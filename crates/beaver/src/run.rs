@@ -13,6 +13,7 @@ use crate::checks;
 use crate::config::{Config, EnvConfig, RouteRole};
 use crate::container::{self, Container};
 use crate::context;
+use crate::gates;
 use crate::git;
 use crate::index;
 use crate::models;
@@ -147,6 +148,12 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
         }
         _ => String::new(),
     };
+    let gates = cfg.gates.as_ref().map(|g| g.describe()).unwrap_or_default();
+    let commit = if cfg.commit.conventional {
+        crate::commit::describe()
+    } else {
+        String::new()
+    };
     format!(
         "You are running under beaver (Beaver), an orchestrator for coding agents.\n\
          {role}\
@@ -154,7 +161,7 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
          already that worktree: run commands from it, without `cd`, and stay inside it.\n\
          Run one command per shell call instead of chaining them with `&&`, `;` or `|`.\n\
          Do not commit, push or switch branches: beaver runs the checks and commits when they pass.\n\
-         The task is done when all of these commands succeed:\n{checks}\
+         The task is done when all of these commands succeed:\n{checks}{gates}\
          Keep changes minimal and focused on the task.\n\
          The context may include the project brief: what the person already decided. Read it \
          first; its decisions are settled, so do not contradict them or ask again about \
@@ -166,9 +173,12 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
          If a decision the task and the brief do not answer would change the work, you may \
          stop and ask: end your final message with one line {ASK_MARKER} followed by a JSON \
          array of at most 5 questions, each {{\"id\": \"...\", \"text\": \"...\", \"why\": \"...\", \
-         \"options\": [], \"suggested\": null, \"multi\": false, \"free_text\": true}}. The card \
+         \"options\": [\"A\", \"B\"], \"suggested\": \"A\", \"multi\": false, \"free_text\": true}}. The card \
          waits for the person and you continue on this branch with the answers. Do not ask \
-         what you can decide or find in the repository.\n\
+         what you can decide or find in the repository. \
+         Write each question in the task's language, for a person who does not read code, and \
+         always set \"suggested\" to the answer you would pick, exactly as written in \"options\".\n\
+         {commit}\
          The context below has a map of the repository (`.beaver/index.md`: every file with \
          its symbols) and the full current contents of each `<file>` entry. Do not read \
          those entries again, and use the map instead of exploring with ls, find or grep. \
@@ -388,8 +398,17 @@ pub fn run_observed(
     let wt = match existing {
         Some(wt) => wt.clone(),
         None => {
-            let base = git::resolve_rev(&root, base.unwrap_or("HEAD"))?;
-            git::create_worktree(&root, &slug, &base)?
+            let base = match (base, &cfg.branch.from) {
+                (None, Some(from)) => git::fetch_branch(&root, from)?,
+                (b, _) => git::resolve_rev(&root, b.unwrap_or("HEAD"))?,
+            };
+            match card.source.key() {
+                Some(key) => {
+                    let remote = cfg.branch.from.as_deref().and_then(|f| f.split_once('/'));
+                    git::create_issue_worktree(&root, key, &base, remote.map(|(r, _)| r))?
+                }
+                None => git::create_worktree(&root, &slug, &base)?,
+            }
         }
     };
     let mut log = RunLog::create(&root, &slug)?;
@@ -587,10 +606,28 @@ pub fn run_observed(
     {
         log.event("note", &json!({ "text": note }))?;
     }
+    if !cfg.setup.is_empty() {
+        eprintln!("beaver: preparing the worktree");
+        let results = checks::run_all_cancel(&wt.path, &cfg.setup, container.as_ref(), cancel)?;
+        log.event("setup", &json!({ "commands": results }))?;
+        if stopped(cancel) {
+            summary.status = Status::Stopped;
+            summary.error = Some(STOPPED.into());
+            log.event("run_end", &summary)?;
+            return Ok(summary);
+        }
+        if let Some(r) = results.iter().find(|r| !r.ok) {
+            summary.error = Some(format!("setup failed: `{}`\n{}", r.command, r.errors));
+            log.event("run_end", &summary)?;
+            return Ok(summary);
+        }
+    }
     let mut prompt = task.to_string();
     // A resumed card continues its agent session.
     let mut session: Option<String> = steer.and_then(|s| s.session());
     let mut review_rounds = 0;
+    // Kept across attempts: a retry that only fixes a check may not repeat it.
+    let mut proposal: Option<crate::commit::Proposal> = None;
 
     for attempt in 1..=cfg.max_attempts {
         if attempt > 1 && over_budget(cfg, summary.cost_usd) {
@@ -765,7 +802,27 @@ pub fn run_observed(
 
         let fixes = checks::run_fixes(&wt.path, &cfg.fixes, container.as_ref())?;
         eprintln!("beaver: attempt {attempt}: checking");
-        let results = checks::run_all_cancel(&wt.path, &cfg.checks, container.as_ref(), cancel)?;
+        // The gates first: they are instant, and all of them report.
+        let mut results = match &cfg.gates {
+            Some(g) => gates::check_worktree(&root, &wt.path, g, &wt.base)?,
+            None => Vec::new(),
+        };
+        let mut message = commit_message(task, attempt, &log.path);
+        if cfg.commit.conventional && git::has_changes(&wt.path)? {
+            proposal = crate::commit::parse(&res.result).or(proposal);
+            let (text, verdict) =
+                crate::commit::gate(&wt.path, &cfg.commit, card.source.key(), proposal.as_ref())?;
+            message = text;
+            results.push(verdict);
+        }
+        if results.iter().all(|r| r.ok) {
+            results.extend(checks::run_all_cancel(
+                &wt.path,
+                &cfg.checks,
+                container.as_ref(),
+                cancel,
+            )?);
+        }
         if stopped(cancel) {
             summary.status = Status::Stopped;
             summary.error = Some(STOPPED.into());
@@ -778,10 +835,7 @@ pub fn run_observed(
         let passed = results.iter().all(|r| r.ok);
         let mut commit = None;
         if passed && git::has_changes(&wt.path)? {
-            commit = Some(git::commit_all(
-                &wt.path,
-                &commit_message(task, attempt, &log.path),
-            )?);
+            commit = Some(git::commit_all(&wt.path, &message)?);
         }
         log.event(
             "attempt",

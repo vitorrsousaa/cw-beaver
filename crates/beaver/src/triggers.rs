@@ -186,6 +186,7 @@ pub fn slack_task_fields(
         Source {
             kind: "slack".into(),
             external_id: Some(slack_external_id(channel, &m.ts)),
+            identifier: None,
             url: None,
         },
     )
@@ -206,7 +207,9 @@ fn column_name(c: Column) -> &'static str {
         Column::Ready => "ready",
         Column::Running => "running",
         Column::Review => "review",
+        Column::ReadyForQa => "ready_for_qa",
         Column::Done => "done",
+        Column::NeedsDev => "needs_dev",
         Column::Failed => "failed",
     }
 }
@@ -224,8 +227,10 @@ pub fn slack_status(task: &Task) -> Option<String> {
         "Card".to_string()
     };
     match task.column {
-        Column::Running => Some(format!("{label} is running.")),
+        Column::Running => Some(format!("{label} is in progress.")),
         Column::Review => Some(format!("{label} is ready for review.")),
+        Column::ReadyForQa => Some(format!("{label} is ready for QA.")),
+        Column::NeedsDev => Some(format!("{label} needs a developer.")),
         Column::Failed => Some(match task.error.as_deref().filter(|e| !e.is_empty()) {
             Some(e) => format!("{label} failed: {}", e.lines().next().unwrap_or(e)),
             None => format!("{label} failed."),
@@ -280,6 +285,7 @@ pub fn to_task_fields(issue: &Issue) -> (String, String, Source) {
         Source {
             kind: "github".into(),
             external_id: Some(external_id(issue)),
+            identifier: None,
             url: Some(issue.url.clone()),
         },
     )
@@ -493,7 +499,7 @@ mod tests {
         let mut t = slack_card("1.5", Column::Ready);
         assert_eq!(slack_status(&t), None);
         t.column = Column::Running;
-        assert!(slack_status(&t).unwrap().contains("running"));
+        assert!(slack_status(&t).unwrap().contains("in progress"));
         mark_slack_reported(&mut t);
         assert_eq!(slack_status(&t), None);
         t.column = Column::Done;

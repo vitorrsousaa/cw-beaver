@@ -1,6 +1,7 @@
 //! Tasks on a project's kanban board, one JSON file each under
 //! `<repo>/.beaver/board/`. Never committed: `.beaver/` is excluded from git.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,7 +20,12 @@ pub enum Column {
     Running,
     /// Checks passed; the branch waits for a merge or a discard.
     Review,
+    /// Every check of its pull request passed; a person tests it.
+    ReadyForQa,
     Done,
+    /// The analysis before the first run says the task is not for this board:
+    /// a developer takes it, or a person makes it smaller. No code was written.
+    NeedsDev,
     /// Out of attempts, agent error, or interrupted.
     Failed,
 }
@@ -29,6 +35,11 @@ impl Column {
     /// the worker (running, review, failed) or an action (done).
     pub fn is_manual(self) -> bool {
         matches!(self, Column::Backlog | Column::Ready)
+    }
+
+    /// The agent is done and a person has the card: Review or Ready for QA.
+    pub fn with_person(self) -> bool {
+        matches!(self, Column::Review | Column::ReadyForQa)
     }
 }
 
@@ -58,6 +69,9 @@ pub struct Source {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
+    /// The key people use, such as `CWS-12`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -67,9 +81,54 @@ impl Default for Source {
         Self {
             kind: "local".into(),
             external_id: None,
+            identifier: None,
             url: None,
         }
     }
+}
+
+impl Source {
+    /// The issue key (`CWS-12`), only when it has that exact shape: it names
+    /// the card's branch and folder.
+    pub fn key(&self) -> Option<&str> {
+        self.identifier.as_deref().filter(|k| is_issue_key(k))
+    }
+}
+
+/// `CWS-12`: capital letters and digits starting with a letter, a dash, a
+/// number.
+pub fn is_issue_key(k: &str) -> bool {
+    k.split_once('-').is_some_and(|(team, n)| {
+        team.starts_with(|c: char| c.is_ascii_uppercase())
+            && team
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// Where the checks of a pull request stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    Pending,
+    Passed,
+    Failed,
+}
+
+/// The checks of a card's pull request at one commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrChecks {
+    /// The commit they ran on.
+    pub head: String,
+    pub state: CheckState,
+    pub finished: usize,
+    pub total: usize,
+    /// What stands in the way, by name.
+    #[serde(default)]
+    pub failing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +198,12 @@ pub struct Task {
     /// The GitHub PR beaver opened for this card, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// The checks of that pull request, as last seen (`[qa]` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_checks: Option<PrChecks>,
+    /// What the analysis before the first run found (`[triage]` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<crate::triage::Triage>,
     /// Automatic land attempts (rebase requeues and retries) since this
     /// card's last passing run; reset when a fresh run reaches Review.
     #[serde(default)]
@@ -202,6 +267,14 @@ pub struct Task {
     /// Epoch ms when the card started waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions_at: Option<u64>,
+    /// The stage the card is in and since when (epoch ms), and the time it
+    /// spent in each stage it left. Kept by [`Board::save`]; see `flow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage_ms: BTreeMap<String, u64>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -273,6 +346,8 @@ impl Task {
             kind: Kind::Task,
             depends_on: Vec::new(),
             pr_url: None,
+            pr_checks: None,
+            triage: None,
             land_attempts: 0,
             land_retry_at: None,
             landed_sha: None,
@@ -292,6 +367,9 @@ impl Task {
             slack_column: None,
             questions: None,
             questions_at: None,
+            stage: None,
+            stage_at: None,
+            stage_ms: BTreeMap::new(),
         }
     }
 
@@ -543,8 +621,9 @@ impl Board {
             task.number = self.next_number()?;
         }
         task.updated_at = now_ms() as u64;
+        crate::flow::track(task, task.updated_at);
         match task.column {
-            Column::Review | Column::Failed => {
+            Column::Review | Column::ReadyForQa | Column::Failed => {
                 if task.idle_since.is_none() {
                     task.idle_since = Some(task.updated_at);
                     task.trimmed = None;

@@ -1530,7 +1530,7 @@ fn restart_falls_back_to_clearing_the_branch_when_the_worktree_is_gone() {
     let chat = board.chat(&t.id).unwrap();
     assert!(
         chat.iter()
-            .any(|c| c.text.contains("Back in Ready to start over")),
+            .any(|c| c.text.contains("Back in the queue to start over")),
         "{chat:?}"
     );
 }

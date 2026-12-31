@@ -81,15 +81,68 @@ static WORKTREE_LOCK: Mutex<()> = Mutex::new(());
 /// Creates branch `beaver/<slug>` (or `beaver/<slug>-2`, `-3`… if taken) from `base`
 /// (a resolved commit hash), checked out in `<root>/.beaver/worktrees/<name>`.
 pub fn create_worktree(root: &Path, slug: &str, base: &str) -> Result<Worktree> {
+    add_worktree(root, slug, base, "beaver/", &HashSet::new())
+}
+
+/// Creates the branch of a tracker issue: its key as is (`CWS-12`), or
+/// `CWS-12-2`, `CWS-12-3`… when it exists here or in `remote`.
+pub fn create_issue_worktree(
+    root: &Path,
+    key: &str,
+    base: &str,
+    remote: Option<&str>,
+) -> Result<Worktree> {
+    let taken = match remote {
+        Some(r) => remote_branches(root, r, key)?,
+        None => HashSet::new(),
+    };
+    add_worktree(root, key, base, "", &taken)
+}
+
+/// The branches of `remote` whose name starts with `prefix`.
+fn remote_branches(root: &Path, remote: &str, prefix: &str) -> Result<HashSet<String>> {
+    let pattern = format!("refs/heads/{prefix}*");
+    Ok(git(root, &["ls-remote", "--heads", remote, &pattern])?
+        .lines()
+        .filter_map(|l| l.split_once("refs/heads/"))
+        .map(|(_, b)| b.trim().to_string())
+        .collect())
+}
+
+/// Brings a remote branch (`origin/main`) up to date and returns its commit.
+pub fn fetch_branch(root: &Path, from: &str) -> Result<String> {
+    let (remote, branch) = from
+        .split_once('/')
+        .with_context(|| format!("{from} is not a remote branch"))?;
+    git(
+        root,
+        &[
+            "fetch",
+            "-q",
+            remote,
+            &format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}"),
+        ],
+    )
+    .with_context(|| format!("could not update {from}"))?;
+    resolve_rev(root, &format!("refs/remotes/{remote}/{branch}"))
+}
+
+fn add_worktree(
+    root: &Path,
+    slug: &str,
+    base: &str,
+    prefix: &str,
+    taken: &HashSet<String>,
+) -> Result<Worktree> {
     let _guard = WORKTREE_LOCK.lock().unwrap();
     exclude_beaver_dir(root)?;
     let base = base.to_string();
     let mut name = slug.to_string();
     let mut n = 1;
     loop {
-        let branch = format!("beaver/{name}");
+        let branch = format!("{prefix}{name}");
         let path = root.join(BEAVER_DIR).join("worktrees").join(&name);
-        if !branch_exists(root, &branch) && !path.exists() {
+        if !branch_exists(root, &branch) && !taken.contains(&branch) && !path.exists() {
             let path_str = path.to_str().context("worktree path is not UTF-8")?;
             git(
                 root,
@@ -119,6 +172,48 @@ pub fn restore_worktree(root: &Path, path: &Path, branch: &str) -> Result<()> {
     git(root, &["worktree", "prune"])?;
     git(root, &["worktree", "add", "-q", path_str, branch])?;
     Ok(())
+}
+
+/// A checkout of one commit, with no branch, to read from. Goes away when
+/// dropped.
+pub struct Snapshot {
+    root: PathBuf,
+    pub path: PathBuf,
+}
+
+/// Checks `commit` out in `<root>/.beaver/triage/<name>`, in place of whatever
+/// an earlier snapshot of that name left there.
+pub fn snapshot(root: &Path, name: &str, commit: &str) -> Result<Snapshot> {
+    exclude_beaver_dir(root)?;
+    let snap = Snapshot {
+        root: root.to_path_buf(),
+        path: root.join(BEAVER_DIR).join("triage").join(name),
+    };
+    if snap.path.exists() {
+        snap.remove();
+    }
+    let _guard = WORKTREE_LOCK.lock().unwrap();
+    let path_str = snap.path.to_str().context("worktree path is not UTF-8")?;
+    git(
+        root,
+        &["worktree", "add", "-q", "--detach", path_str, commit],
+    )?;
+    Ok(snap)
+}
+
+impl Snapshot {
+    fn remove(&self) {
+        let _guard = WORKTREE_LOCK.lock().unwrap();
+        if let Some(p) = self.path.to_str() {
+            let _ = git(&self.root, &["worktree", "remove", "--force", p]);
+        }
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        self.remove();
+    }
 }
 
 /// Removes only the worktree, keeping its branch. Refuses when the tree has
@@ -316,6 +411,28 @@ pub(crate) mod tests {
         std::fs::write(p.join("README.md"), "hi\n").unwrap();
         commit_all(p, "init").unwrap();
         dir
+    }
+
+    #[test]
+    fn an_issue_names_its_branch_and_never_takes_one_that_exists() {
+        let origin = temp_repo();
+        git(origin.path(), &["branch", "CWS-12"]).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("clone");
+        let from = origin.path().to_str().unwrap();
+        git(d.path(), &["clone", "-q", from, "clone"]).unwrap();
+        // The remote moved on after the clone.
+        std::fs::write(origin.path().join("new.txt"), "x").unwrap();
+        git(origin.path(), &["config", "commit.gpgsign", "false"]).unwrap();
+        let newest = commit_all(origin.path(), "new").unwrap();
+
+        let base = fetch_branch(&root, "origin/main").unwrap();
+        assert_eq!(base, newest);
+        let free = create_issue_worktree(&root, "CWS-1", &base, Some("origin")).unwrap();
+        assert_eq!(free.branch, "CWS-1");
+        assert!(free.path.join("new.txt").exists());
+        let taken = create_issue_worktree(&root, "CWS-12", &base, Some("origin")).unwrap();
+        assert_eq!(taken.branch, "CWS-12-2");
     }
 
     #[test]

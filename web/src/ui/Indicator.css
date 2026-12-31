@@ -4,6 +4,8 @@
 .dot.ready { background: var(--text); }
 .dot.running { background: var(--info); }
 .dot.review { background: var(--accent); }
+.dot.ready_for_qa { background: var(--warn); }
+.dot.needs_dev { background: var(--warn); }
 .dot.failed { background: var(--bad); }
 .dot.done { background: var(--ok); }
 

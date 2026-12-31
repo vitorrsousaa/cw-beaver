@@ -144,7 +144,7 @@ fn a_session_answers_acts_on_the_board_and_resumes() {
     assert_eq!(e.len(), 6);
     assert_eq!(
         e[5]["text"],
-        "Moved \"Write the changelog\" to Ready.\nCould not do it: no card \"nope\" in this project or this answer"
+        "Moved \"Write the changelog\" to the queue.\nCould not do it: no card \"nope\" in this project or this answer"
     );
     let t = call(
         &app,

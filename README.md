@@ -109,8 +109,8 @@ A primeira vez leva alguns minutos. As próximas são rápidas.
 
 2. Abra <http://127.0.0.1:7778> no navegador.
 3. Adicione o projeto em que você quer trabalhar. O Beaver sugere as checagens dele.
-4. Crie um cartão dizendo o que deve mudar.
-5. Arraste o cartão para **Ready**. O agente começa a trabalhar.
+4. Clique em **New task** e puxe a tarefa do Linear pelo código dela (por exemplo, `CWS-123`). Sem Linear no projeto, escreva o que deve mudar.
+5. Clique em **Add and queue**. O agente começa a trabalhar.
 6. Quando o cartão chegar em **Review**, abra, leia a mudança e decida.
 
 Para desligar, volte ao terminal e aperte `Ctrl + C`.
@@ -118,9 +118,10 @@ Para desligar, volte ao terminal e aperte `Ctrl + C`.
 | Coluna | O que significa |
 |---|---|
 | Backlog | Rascunho. Nada roda. |
-| Ready | Na fila, esperando um agente. |
-| Running | O agente está trabalhando. |
-| Review | As checagens passaram. Falta a sua decisão. |
+| In progress | O agente está trabalhando. O cartão com borda tracejada está na fila e começa sozinho. |
+| Review | O agente terminou. Falta a sua decisão. Com `land = "pr"`, o PR já está aberto. |
+| Ready for QA | Todas as checagens do PR passaram. Falta testar. |
+| Needs a dev | A análise do código achou a tarefa grande ou delicada demais. Nada foi escrito, e o cartão diz por quê. |
 | Failed | Não deu certo. O cartão mostra o motivo. |
 | Done | A mudança entrou. |
 
@@ -129,8 +130,19 @@ Para desligar, volte ao terminal e aperte `Ctrl + C`.
 Cada projeto tem um arquivo `beaver.toml` na raiz. Um começo seguro:
 
 ```toml
+setup = ["npm ci"]                     # prepara a cópia antes de o agente começar
 checks = ["npm run lint", "npm test"]  # precisa passar antes da revisão
 max_cost_usd = 3                       # para o cartão quando gastar isso
+
+[gates]                                # travas lidas direto da mudança, sem IA
+allow = ["src/**"]                     # o cartão só mexe aqui
+block = ["src/auth/**"]                # aqui só um dev mexe
+max_files = 5
+max_lines = 100
+
+[triage]
+enabled = true     # antes de escrever, um agente lê o código e diz se a tarefa é simples
+max_files = 3      # acima disso, o cartão vai para Needs a dev
 
 [review]
 enabled = true     # outro agente revisa a mudança antes de você
@@ -138,8 +150,35 @@ enabled = true     # outro agente revisa a mudança antes de você
 [autopilot]
 queue = false      # só uma pessoa coloca cartões na fila
 land = "review"    # só uma pessoa aprova; use "pr" para abrir um pull request
-push = "off"       # não envia nada para o GitHub
+push = "off"       # não envia a branch principal para o GitHub
 ```
+
+Para trabalhar com tarefas do Linear e PR, some isto e troque `land` para `"pr"`:
+
+```toml
+[tracker]
+kind = "linear"
+team = "CWS"
+read_only = true   # só consulta, nunca muda nada no Linear
+required = true    # só roda cartão que veio de uma tarefa
+
+[branch]
+from = "origin/main"   # cada cartão parte da versão mais nova
+
+[commit]
+conventional = true    # fix(CWS-123): short subject, sempre em inglês
+
+[qa]
+enabled = true             # coluna Ready for QA quando o PR passa em tudo
+label = "ephemeral-env"    # etiqueta que sobe o ambiente de teste
+url = "https://app-{issue}.preview.exemplo.com"
+test_dir = "~/Code/inventeer-hub"    # pasta em que o botão Test abre o Claude Code
+test_prompt = "Teste a {issue} no ambiente {url}. PR: {pr}."
+```
+
+O botão **Test** aparece no cartão que está em Ready for QA. Ele abre o terminal com o teste já pedido; quem testa faz o login e decide o que publicar.
+
+A chave do Linear é colada na tela **Config** do projeto. Ela fica só na sua máquina.
 
 **Não use `land = "merge"`** em projetos em que a branch principal vai direto para produção.
 

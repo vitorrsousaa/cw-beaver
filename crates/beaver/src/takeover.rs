@@ -1,6 +1,7 @@
 //! Taking over a card by hand: opening its worktree in an editor or a
 //! terminal on the machine running beaver. Programs are started directly with
-//! the path as one argument, never through a shell.
+//! the path as one argument, never through a shell. A terminal that has to run
+//! something gets a script file, with every value quoted.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -103,6 +104,39 @@ pub fn spec(
     }
 }
 
+/// `s` as one word of a POSIX shell, whatever it holds.
+fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// A script that starts `args` in `dir`.
+pub fn script(dir: &Path, args: &[&str]) -> String {
+    let words: Vec<String> = args.iter().map(|a| quoted(a)).collect();
+    format!(
+        "#!/bin/sh\ncd {} || exit 1\nexec {}\n",
+        quoted(&dir.display().to_string()),
+        words.join(" ")
+    )
+}
+
+/// The program and arguments that run the script at `path` in a terminal
+/// window. `terminal` and `os` are as in [`spec`].
+pub fn script_spec(path: &Path, terminal: Option<&str>, os: &str) -> Spec {
+    let (program, mut args) = terminal.and_then(words).unwrap_or_else(|| {
+        if os == "macos" {
+            ("open".into(), vec!["-a".into(), "Terminal".into()])
+        } else {
+            ("x-terminal-emulator".into(), vec!["-e".into()])
+        }
+    });
+    args.push(path.display().to_string());
+    Spec {
+        program,
+        args,
+        cwd: None,
+    }
+}
+
 /// Starts `spec` without waiting for it.
 pub fn launch(spec: &Spec) -> Result<()> {
     let mut cmd = Command::new(&spec.program);
@@ -170,6 +204,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.program, "kitty");
+    }
+
+    #[test]
+    fn a_script_keeps_every_value_as_one_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = "it's $HOME `id` \"x\"; exit 3";
+        let work = dir.path().join("my 'repo'");
+        std::fs::create_dir(&work).unwrap();
+        let text = script(&work, &["printf", "%s|", odd, "two\nlines"]);
+        let out = Command::new("sh").arg("-c").arg(&text).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{odd}|two\nlines|")
+        );
+
+        let p = Path::new("/home/me/card.command");
+        let s = script_spec(p, None, "macos");
+        assert_eq!(s.program, "open");
+        assert_eq!(s.args, vec!["-a", "Terminal", "/home/me/card.command"]);
+        let s = script_spec(p, None, "linux");
+        assert_eq!(s.program, "x-terminal-emulator");
+        assert_eq!(s.args, vec!["-e", "/home/me/card.command"]);
+        let s = script_spec(p, Some("open -a iTerm"), "macos");
+        assert_eq!(s.args, vec!["-a", "iTerm", "/home/me/card.command"]);
     }
 
     #[test]

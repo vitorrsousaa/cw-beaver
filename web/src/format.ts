@@ -24,6 +24,14 @@ export const duration = (ms: number) => {
   return `${m}m ${String(s % 60).padStart(2, "0")}s`;
 };
 
+/** A length of time that may be days, in its two largest units. */
+export const span = (ms: number) => {
+  const m = Math.floor(ms / 60_000);
+  if (m < 60) return duration(ms);
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
+};
+
 export const ago = (ts: number) => {
   const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
   if (s < 60) return `${s}s ago`;

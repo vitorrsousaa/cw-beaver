@@ -127,8 +127,15 @@ type TrackerStatus = {
   project?: string | null;
   label?: string | null;
   done?: boolean;
+  readOnly?: boolean;
+  required?: boolean;
   hasKey?: boolean;
 };
+
+function trackerWrites(t: TrackerStatus) {
+  if (t.readOnly) return "only read, never changed";
+  return t.done ? "moves issues to done when a card lands" : "comments on issues and leaves them open";
+}
 
 /** The [tracker] section as read-only facts, the key as a write-only field, and the import button. */
 function TrackerCard({ project }: { project: string }) {
@@ -176,7 +183,8 @@ function TrackerCard({ project }: { project: string }) {
       <p className="small">
         {t.kind} · team {t.team}
         {t.project ? ` · project ${t.project}` : ""}
-        {t.label ? ` · label ${t.label}` : ""} · {t.done ? "moves issues to done when a card lands" : "leaves issues open"}{" "}
+        {t.label ? ` · label ${t.label}` : ""} · {trackerWrites(t)}
+        {t.required ? " · cards run only from an issue" : ""}{" "}
         <Pill tone={t.hasKey ? "ok" : "warn"}>{t.hasKey ? "Key stored" : "No key"}</Pill>
       </p>
       <Field label="API key" optional="never shown again">
@@ -498,7 +506,7 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
           onChange={(v) => set({ queue: v === "on", plan: v === "off" ? false : k.plan })}
           options={[
             { value: "off", label: "Stay in Backlog", hint: "You read the spec and queue it." },
-            { value: "on", label: "Go to Ready", hint: "Planned cards, and the ones split off, start on their own." },
+            { value: "on", label: "Go to the queue", hint: "Planned cards, and the ones split off, start on their own." },
           ]}
         />
         <Choice
@@ -510,7 +518,7 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
             {
               value: "on",
               label: "Planned as needed",
-              hint: "When Ready runs dry, the planner takes the top Backlog card, one at a time. Planned cards go to Ready.",
+              hint: "When the queue runs dry, the planner takes the top Backlog card, one at a time. Planned cards go to the queue.",
             },
           ]}
         />

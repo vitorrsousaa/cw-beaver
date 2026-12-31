@@ -295,7 +295,7 @@ function ReviewOnlyBanner() {
   return (
     <div className="limit-banner near" role="status">
       <b>Review only</b>
-      <span>new cards wait in Ready</span>
+      <span>new cards wait in the queue</span>
       <span className="limit-why">
         Only cards sent back from Review (or retried) run. Nothing is planned from Backlog and standing goals don't fire.{" "}
         <Button size="sm" variant="ghost" disabled={busy} onClick={off}>
@@ -315,7 +315,7 @@ const WINDOWS: Record<string, string> = {
 
 /**
  * The Claude plan's usage limit, on every page: red once it is reached (the
- * cards wait in Ready until the reset), yellow when the CLI says it is near,
+ * cards wait in the queue until the reset), yellow when the CLI says it is near,
  * blue while finish mode holds new cards back so running work can wrap up.
  * Only what the CLI reports; beaver does not estimate usage.
  */
@@ -360,7 +360,7 @@ function LimitBanner({ reviewCount, project }: { reviewCount: number; project: s
       {near && used && <span>{used}</span>}
       <span className="limit-why">
         {reached
-          ? "Cards wait in Ready and start again on their own after the reset."
+          ? "Cards wait in the queue and start again on their own after the reset."
           : "Cards keep running; they pause on their own if the limit is reached."}
       </span>
       {nudge}

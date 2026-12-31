@@ -172,7 +172,9 @@ pub fn orphans(
             if name == "land-merge" || !e.path().is_dir() {
                 continue;
             }
-            if !live_branches.contains(&format!("beaver/{name}")) {
+            // A card from an issue has the folder and the branch named alike.
+            if !live_branches.contains(&format!("beaver/{name}")) && !live_branches.contains(&name)
+            {
                 found.folders.push(e.path());
             }
         }

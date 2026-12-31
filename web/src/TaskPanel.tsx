@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useReveal } from "./reveal";
-import { answerTask, api, useAgents, usePoll, type Question, type RunDetail, type ServerInfo, type Task } from "./api";
+import { answerTask, api, useAgents, usePoll, type Question, type RunDetail, type ServerInfo, type Task, type Triage } from "./api";
 import { Questions } from "./Chat";
 import { AgentPicker, EpicPicker, PriorityChoice } from "./Dialogs";
-import { cardHref, cardRef, descendants, epicOf, landNote, progress, waitingText } from "./cards";
+import { boardColumn, cardHref, cardRef, descendants, epicOf, landNote, progress, waitingText } from "./cards";
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
 import { Markdown } from "./Markdown";
+import { TestButton } from "./TestButton";
 import { CardDeploy } from "./Deploy";
 import {
   Actions,
@@ -127,7 +128,9 @@ function Body({
   const agents = useAgents(t.project);
   const chat = usePoll<ChatEntry[]>(`/api/tasks/${t.id}/chat`, 1500);
   const server = usePoll<ServerInfo>("/api/server", 30000);
-  const col = COLUMNS.find((c) => c.id === t.column)!;
+  const col = COLUMNS.find((c) => c.id === boardColumn(t.column))!;
+  /** The agent is done and a person has the card. */
+  const withPerson = t.column === "review" || t.column === "ready_for_qa";
   const hasBranch = !!t.branch && t.column !== "done";
   const shown: Tab = tab === "changes" && !hasBranch ? "conversation" : tab;
 
@@ -159,6 +162,7 @@ function Body({
         <Pill tone="neutral" outline className="col-pill">
           <Dot col={t.column} />
           {col.label}
+          {t.column === "ready" && " · queued"}
         </Pill>
         {projectName && <span className="muted small ellip">{projectName}</span>}
         {t.kind === "epic" ? (
@@ -185,7 +189,7 @@ function Body({
         )}
         {t.source.kind === "linear" && t.source.url && (
           <a className="small" href={t.source.url} target="_blank" rel="noreferrer">
-            Linear ↗
+            {t.source.identifier ?? "Linear"} ↗
           </a>
         )}
         <span className="spacer" />
@@ -216,17 +220,52 @@ function Body({
               Back to backlog
             </Button>
           )}
+          {t.column === "needs_dev" && (
+            <>
+              <Hint text="Reads the code again. Edit the task first: make it smaller or say what was missing.">
+                <Button variant="primary" disabled={busy} onClick={() => act("PATCH", "", { column: "ready" })}>
+                  Analyse again
+                </Button>
+              </Hint>
+              <Button disabled={busy} onClick={() => act("PATCH", "", { column: "backlog" })}>
+                Back to backlog
+              </Button>
+            </>
+          )}
           {t.column === "failed" && (
             <Button variant="primary" disabled={busy} onClick={() => act("PATCH", "", { column: "ready" })}>
               Retry
             </Button>
           )}
-          {t.column === "review" && (
+          {withPerson && t.prUrl && (
+            <a className="small" href={t.prUrl} target="_blank" rel="noreferrer">
+              Pull request ↗
+            </a>
+          )}
+          {t.column === "review" && t.prUrl && t.prChecks?.state === "passed" && agents?.qa && (
+            <Button variant="primary" disabled={busy} onClick={() => act("POST", "/qa")}>
+              Send to QA
+            </Button>
+          )}
+          <TestButton
+            t={t}
+            onOpened={() => {
+              setError(null);
+              chat.reload();
+            }}
+            onError={setError}
+          />
+          {t.column === "review" && !t.prUrl && agents?.autopilot.land === "pr" && (
+            <Button variant="primary" disabled={busy} onClick={() => act("POST", "/pr")}>
+              Open pull request
+            </Button>
+          )}
+          {t.column === "review" && !t.prUrl && agents && agents.autopilot.land !== "pr" && (
             <Button variant="primary" disabled={busy} onClick={() => act("POST", "/merge", undefined, true)}>
               Merge
             </Button>
           )}
-          {(t.column === "review" || t.column === "failed") && (
+          {(withPerson || t.column === "failed") && (
             <Button disabled={busy} onClick={() => act("POST", "/discard")}>
               Discard to backlog
             </Button>
@@ -236,7 +275,7 @@ function Body({
               Resume
             </Button>
           )}
-          {(t.column === "review" || t.column === "failed" || (t.column === "ready" && t.paused)) &&
+          {(withPerson || t.column === "failed" || (t.column === "ready" && t.paused)) &&
             t.worktree && (
               <>
                 {server.data?.local && (
@@ -393,12 +432,22 @@ const COMPOSER: Record<Task["column"], { placeholder: string; send: string; hint
   running: {
     placeholder: "Ask for changes…",
     send: "Save for the agent",
-    hint: "Saved for when this run ends: then the card goes back to Ready, first in line, with your notes.",
+    hint: "Saved for when this run ends: then the card goes back to the queue, first in line, with your notes.",
   },
   review: {
     placeholder: "Ask for changes…",
     send: "Send back",
     hint: "The agent continues on the same branch.",
+  },
+  ready_for_qa: {
+    placeholder: "What did not work in the test?",
+    send: "Send back",
+    hint: "The agent continues on the same branch and pull request.",
+  },
+  needs_dev: {
+    placeholder: "Say what was missing, or ask for less…",
+    send: "Add and analyse again",
+    hint: "Goes into the task details, and the code is read again.",
   },
   failed: {
     placeholder: "Tell the agent what to fix…",
@@ -900,14 +949,15 @@ function LiveWorking({ t }: { t: Task }) {
   );
   const feed = (data?.events ?? []).filter((e) => e.event === "feed");
   const last = feed[feed.length - 1];
-  const who = last?.round ? "reviewer" : (t.agent ?? "agent");
+  const reading = !!log?.includes("-triage-");
+  const who = reading ? "analysis" : last?.round ? "reviewer" : (t.agent ?? "agent");
   const line = "starting…";
   const live: Live = {
     steps: feed.slice(-6).map((e) => String(e.line ?? "").trim()),
     count: feed.length,
     since: feed[0]?.ts_ms,
   };
-  const sub = last?.round ? `round ${last.round}` : data ? `attempt ${(data.summary.attempts ?? 0) + 1}` : undefined;
+  const sub = reading ? "no code yet" : last?.round ? `round ${last.round}` : data ? `attempt ${(data.summary.attempts ?? 0) + 1}` : undefined;
   return (
     <>
       <Working who={who} line={line} sub={sub} live={live} />
@@ -935,7 +985,7 @@ function Details({
   busy: boolean;
   act: (method: string, path: string, payload?: unknown) => Promise<void>;
 }) {
-  const editable = (t.column === "backlog" || t.column === "ready" || t.column === "failed") && !t.planning;
+  const editable = (t.column === "backlog" || t.column === "ready" || t.column === "needs_dev" || t.column === "failed") && !t.planning;
   const [title, setTitle] = useState(t.title);
   const [body, setBody] = useState(t.body);
   useEffect(() => {
@@ -1223,6 +1273,7 @@ function Details({
           {t.landedAt ? ` · ${clock(t.landedAt)} · ${ago(t.landedAt)}` : ""}
         </p>
       )}
+      {t.triage && <Analysis a={t.triage} />}
       {t.touches.length > 0 && (
         <section>
           <h3>Touches</h3>
@@ -1242,12 +1293,13 @@ function Details({
           <ul className="run-list">
             {[...t.runs].reverse().map((r) => {
               const ts = Number(r.split("-")[0]);
-              const planner = r.slice(String(ts).length + 1).startsWith("plan-");
+              const name = r.slice(String(ts).length + 1);
+              const role = name.startsWith("plan-") ? "planner" : name.startsWith("triage-") ? "analysis" : null;
               return (
                 <li key={r}>
                   <a href={`#/p/${proj}/runs/${encodeURIComponent(r)}`}>
-                    <span className={`run-kind ${planner ? "planner" : ""}`}>
-                      {planner ? "planner" : (t.agent ?? "implementer")}
+                    <span className={`run-kind ${role ? "planner" : ""}`}>
+                      {role ?? t.agent ?? "implementer"}
                     </span>
                     <span className="run-when">{ts ? `${clock(ts)} · ${ago(ts)}` : r}</span>
                     <span className="run-go">Open run →</span>
@@ -1259,6 +1311,38 @@ function Details({
         </section>
       )}
     </div>
+  );
+}
+
+/** What the analysis before the first run found in the code. */
+function Analysis({ a }: { a: Triage }) {
+  return (
+    <section>
+      <h3>Analysis</h3>
+      <p>
+        <Pill outline compact tone={a.fits ? "ok" : "warn"}>
+          {a.fits ? "Fits" : "Needs a dev"}
+        </Pill>{" "}
+        {a.complexity} complexity · about {a.lines} line{a.lines === 1 ? "" : "s"} · {a.files.length} file{a.files.length === 1 ? "" : "s"}
+      </p>
+      {a.summary && <p>{a.summary}</p>}
+      {a.reasons.length > 0 && (
+        <ul>
+          {a.reasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
+      {a.files.length > 0 && (
+        <ul className="touches-list">
+          {a.files.map((f) => (
+            <li key={f}>
+              <code>{f}</code>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 

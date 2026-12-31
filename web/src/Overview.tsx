@@ -1,6 +1,6 @@
 import { usePoll, type Project, type ProjectOverview, type Task } from "./api";
 import { cardHref, cardRef, queueCmp } from "./cards";
-import { ago, usd } from "./format";
+import { ago, span, usd } from "./format";
 import { Card, Chip, Empty, Metric, Metrics, Pill, type Tone } from "./ui";
 import { DeployCard } from "./Deploy";
 import "./Overview.css";
@@ -19,6 +19,7 @@ export function Overview({ project }: { project: Project }) {
   const col = (c: Task["column"]) => all.filter((t) => t.column === c);
   const review = col("review");
   const failed = col("failed");
+  const needsDev = col("needs_dev");
   const running = col("running");
   const ready = col("ready").sort((a, b) => (a.queuePosition ?? 1e9) - (b.queuePosition ?? 1e9) || queueCmp(a, b));
   const errors = all.filter((t) => t.source?.kind === "errlog" && t.column !== "done");
@@ -29,16 +30,17 @@ export function Overview({ project }: { project: Project }) {
   return (
     <div className="overview">
       <Metrics>
-        <Metric label="Running" value={String(running.length)} />
+        <Metric label="In progress" value={String(running.length)} />
         <Metric label="In review" value={String(review.length)} />
-        <Metric label="Ready" value={String(ready.length)} />
+        <Metric label="Ready for QA" value={String(col("ready_for_qa").length)} />
+        <Metric label="Queued" value={String(ready.length)} />
         <Metric label="Failed" value={String(failed.length)} />
         <Metric label="Spent, 24h" value={ov.data ? usd(ov.data.spend24h) : "…"} />
       </Metrics>
 
       <div className="overview-grid">
-        <Section title="Needs you" more={`${base}/board`} empty="Nothing in Review or Failed.">
-          {[...review, ...failed].map((t) => (
+        <Section title="Needs you" more={`${base}/board`} empty="Nothing waits for you.">
+          {[...review, ...needsDev, ...failed].map((t) => (
             <CardLine key={t.id} t={t} prefix={project.prefix} tone={t.column === "failed" ? "bad" : "warn"} />
           ))}
         </Section>
@@ -47,7 +49,7 @@ export function Overview({ project }: { project: Project }) {
             <CardLine key={t.id} t={t} prefix={project.prefix} tone="info" pulse note={t.agent ?? undefined} />
           ))}
         </Section>
-        <Section title="Up next" more={`${base}/board`} empty="Ready is empty.">
+        <Section title="Up next" more={`${base}/board`} empty="The queue is empty.">
           {ready.slice(0, 6).map((t) => (
             <CardLine key={t.id} t={t} prefix={project.prefix} note={t.queuePosition ? `#${t.queuePosition} in queue` : undefined} />
           ))}
@@ -59,6 +61,8 @@ export function Overview({ project }: { project: Project }) {
         </Section>
       </div>
 
+      {ov.data?.flow && <FlowCard flow={ov.data.flow} />}
+
       <DeployCard project={project.id} />
 
       <Card className="overview-setup">
@@ -67,7 +71,7 @@ export function Overview({ project }: { project: Project }) {
         </h2>
         {k ? (
           <div className="overview-chips">
-            <Setting label="Planner's cards" value={k.queue ? "go to Ready" : "stay in Backlog"} />
+            <Setting label="Planner's cards" value={k.queue ? "go to the queue" : "stay in Backlog"} />
             <Setting label="Plans Backlog" value={k.plan ? "on" : "off"} />
             <Setting label="Review" value={k.review ? "on" : "off"} />
             <Setting label="Land" value={k.land} />
@@ -98,6 +102,51 @@ export function Overview({ project }: { project: Project }) {
         </p>
       </Card>
     </div>
+  );
+}
+
+const STAGE: Record<string, string> = {
+  backlog: "Backlog",
+  question: "Waiting for an answer",
+  ready: "In the queue",
+  running: "Agent working",
+  needs_dev: "Waiting for a developer",
+  failed: "Failed",
+  review: "Waiting for your review",
+  pull_request: "Pull request open",
+  ready_for_qa: "Waiting for QA",
+};
+
+/** What a delivered card costs and where cards wait the longest. */
+function FlowCard({ flow }: { flow: NonNullable<ProjectOverview["flow"]> }) {
+  return (
+    <Card className="overview-section">
+      <h2>Cost and waiting</h2>
+      <p className="small">
+        {flow.costPerDelivered === null
+          ? "No card delivered yet."
+          : `${flow.delivered} delivered · ${usd(flow.costPerDelivered)} each, failed cards included`}
+      </p>
+      {flow.stages.length > 0 && (
+        <ul>
+          {flow.stages.map((s) => (
+            <li key={s.stage}>
+              <span className="overview-title">{STAGE[s.stage] ?? s.stage}</span>
+              <span className="overview-meta">
+                {s.stage === flow.slowest && (
+                  <Pill tone="warn" compact>
+                    slowest
+                  </Pill>
+                )}
+                <span className="muted small">
+                  {span(s.meanMs)} on average · {s.cards} card{s.cards === 1 ? "" : "s"}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
   );
 }
 

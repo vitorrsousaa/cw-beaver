@@ -12,7 +12,7 @@ const NEXT_SHOWN = 8;
 
 /**
  * What the team is doing: each agent and its load, what runs now and its
- * latest step, what comes next from Ready, and what waits on a person.
+ * latest step, what comes next in the queue, and what waits on a person.
  */
 export function Team({
   project,
@@ -96,10 +96,10 @@ export function Team({
       <div className="team-grid">
         <Card className="team-section">
           <h2>
-            Running now <span className="count">{running.length}</span>
+            In progress <span className="count">{running.length}</span>
           </h2>
           {running.length === 0 && planning.length === 0 ? (
-            <ListEmpty>Nobody is working. Queue a card in Ready.</ListEmpty>
+            <ListEmpty>Nobody is working. Queue a card to start.</ListEmpty>
           ) : (
             <div className="team-running">
               {running.map((t) => (
@@ -137,7 +137,7 @@ export function Team({
             Up next <span className="count">{ready.length}</span>
           </h2>
           {ready.length === 0 ? (
-            <ListEmpty>Ready is empty.</ListEmpty>
+            <ListEmpty>The queue is empty.</ListEmpty>
           ) : (
             <List variant="menu">
               {ready.slice(0, NEXT_SHOWN).map((t, i) => row(t, <Tag>{who(t)}</Tag>, i === 0 ? "next to start" : undefined))}

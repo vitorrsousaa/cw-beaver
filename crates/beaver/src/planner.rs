@@ -252,7 +252,9 @@ pub fn system_prompt(
          instead of {PLAN_MARKER}: {{\"id\": \"hosting\", \"text\": \"...\", \"why\": \"...\", \
          \"options\": [\"A\", \"B\"], \"suggested\": \"A\", \"multi\": false, \"free_text\": true}}. \
          The card waits for the person and you are run again with the answers. Ask only \
-         what changes the plan, and never what the brief settles.\n\
+         what changes the plan, and never what the brief settles. \
+         Write each question in the task's language, for a person who does not read code, and \
+         always set \"suggested\" to the answer you would pick, exactly as written in \"options\".\n\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
          \"touches\": [], \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \

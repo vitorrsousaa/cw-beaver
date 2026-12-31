@@ -181,7 +181,7 @@ fn a_mention_becomes_one_card_and_its_thread_hears_each_change_once() {
         assert_eq!(s["channel"], "C123");
         assert_eq!(s["thread_ts"], "100.1");
     }
-    assert!(sent[0]["text"].as_str().unwrap().contains("running"));
+    assert!(sent[0]["text"].as_str().unwrap().contains("in progress"));
     assert!(sent[1]["text"].as_str().unwrap().contains("review"));
     assert!(sent[2]["text"].as_str().unwrap().contains("0123456789"));
     assert!(!sent.iter().any(|s| s.to_string().contains(TOKEN)));

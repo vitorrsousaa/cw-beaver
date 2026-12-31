@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
-import { addGroup, api, useAgents, usePoll, type CatalogEntry, type Column, type Priority, type Project, type ProviderStatus, type ServerInfo, type Settings, type Task } from "./api";
+import { addGroup, api, useAgents, usePoll, type CatalogEntry, type Column, type Priority, type Project, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
-import { ago, bytes } from "./format";
-import { Actions, Button, Choice, CodeBlock, ConfirmButton, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Pill, Textarea } from "./ui";
+import { bytes } from "./format";
+import { Actions, Button, Choice, CodeBlock, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
 import { subscribeToPush, unsubscribeFromPush } from "./push";
 import "./Dialogs.css";
 
@@ -45,15 +45,50 @@ export function NewTask({
   const [priority, setPriority] = useState<Priority>(2);
   const [kind, setKind] = useState<"task" | "epic">("task");
   const [parent, setParent] = useState("");
+  const [issue, setIssue] = useState("");
+  const [pulled, setPulled] = useState<string | null>(null);
+  const tracker = usePoll<{ configured: boolean; hasKey: boolean; team?: string; required?: boolean }>(
+    pid ? `/api/projects/${encodeURIComponent(pid)}/tracker` : null,
+    60000,
+  ).data;
+  const issues = usePoll<{ issues: { key: string; title: string; state: string }[] }>(
+    tracker?.configured && tracker.hasKey ? `/api/projects/${encodeURIComponent(pid)}/tracker/issues` : null,
+    60000,
+  );
   const agents = useAgents(pid);
   const prefix = projects.find((p) => p.id === pid)?.prefix ?? "";
   const mine = epics.filter((e) => e.project === pid && e.column !== "done");
   const { busy, error, run } = useSubmit();
   const create = (column: Column) =>
     run(async () => {
-      await api("POST", "/api/tasks", { project: pid, title, body, column, agent: agent || null, priority, kind, parent: parent || null });
+      await api("POST", "/api/tasks", {
+        project: pid,
+        title,
+        body,
+        column,
+        agent: agent || null,
+        priority,
+        kind,
+        parent: parent || null,
+        issue: kind === "task" ? pulled : null,
+      });
       onCreated();
     });
+  /** Reads the issue from Linear and fills the form with it. */
+  const pull = (text: string) =>
+    run(async () => {
+      const key = text.match(/[a-z][a-z0-9]*-\d+/i)?.[0].toUpperCase() ?? text.trim();
+      const r = await api<{ title: string; body: string }>(
+        "GET",
+        `/api/projects/${encodeURIComponent(pid)}/tracker/issues/${encodeURIComponent(key)}`,
+      );
+      setIssue(key);
+      setPulled(key);
+      setTitle(r.title);
+      setBody(r.body);
+    });
+  /** Only a card from Linear can run in this project. */
+  const needsIssue = kind === "task" && !!tracker?.configured && !!tracker.required && !pulled;
   return (
     <Modal title="New task" onClose={onClose}>
       <Form
@@ -70,8 +105,41 @@ export function NewTask({
             options={projects.map((p) => ({ value: p.id, label: p.name }))}
           />
         )}
+        {kind === "task" && tracker?.configured && (
+          <Field label="Linear task" optional={pulled ? `${pulled} pulled in` : "pick one, or paste its key or link"}>
+            <div className="issue-pull">
+              <Input
+                list="linear-issues"
+                value={issue}
+                disabled={!tracker.hasKey}
+                placeholder={tracker.hasKey ? `${tracker.team}-123` : "Add the Linear API key in Config first"}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setIssue(v);
+                  setPulled(null);
+                  if (issues.data?.issues.some((i) => i.key === v)) pull(v);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter") return;
+                  e.preventDefault();
+                  if (issue.trim()) pull(issue);
+                }}
+              />
+              <Button disabled={busy || !issue.trim() || !!pulled} onClick={() => pull(issue)}>
+                Pull
+              </Button>
+            </div>
+            <datalist id="linear-issues">
+              {issues.data?.issues.map((i) => (
+                <option key={i.key} value={i.key}>
+                  {i.title} ({i.state})
+                </option>
+              ))}
+            </datalist>
+          </Field>
+        )}
         <Field label="Title">
-          <Input autoFocus value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add a --json flag to beaver eval" />
+          <Input autoFocus={!tracker?.configured} value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add a --json flag to beaver eval" />
         </Field>
         <Field label="Details" optional="optional">
           <Textarea
@@ -102,7 +170,7 @@ export function NewTask({
             {kind === "epic" ? "Add epic" : "Add to backlog"}
           </Button>
           {kind === "task" && (
-            <Button variant="primary" disabled={busy || !title.trim() || !pid} onClick={() => create("ready")}>
+            <Button variant="primary" disabled={busy || !title.trim() || !pid || needsIssue} onClick={() => create("ready")}>
               Add and queue
             </Button>
           )}
@@ -453,8 +521,6 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             </Field>
           )}
           <FormSep />
-          <Providers />
-          <FormSep />
           <AgentCatalog />
           <FormSep />
           <ServerControls />
@@ -524,106 +590,6 @@ function DiskSection({ s, setS }: { s: Settings; setS: (s: Settings) => void }) 
       ))}
       {error && <FieldError>{error}</FieldError>}
     </>
-  );
-}
-
-/** Provider keys: write-only. The server says whether a key is set and when, never the key. */
-function Providers() {
-  const [list, setList] = useState<ProviderStatus[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const load = () =>
-    api<ProviderStatus[]>("GET", "/api/providers")
-      .then(setList)
-      .catch((e) => setError((e as Error).message));
-  useEffect(() => {
-    load();
-  }, []);
-  return (
-    <div className="field">
-      <span className="field-label">Providers</span>
-      <p className="muted small">API keys for the providers agents may call. A key is stored on the server and never shown again.</p>
-      {error && <FieldError>{error}</FieldError>}
-      {list?.map((p) => (
-        <ProviderRow key={p.id} p={p} reload={load} />
-      ))}
-    </div>
-  );
-}
-
-function ProviderRow({ p, reload }: { p: ProviderStatus; reload: () => Promise<unknown> }) {
-  const [key, setKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [test, setTest] = useState<string | null>(null);
-  const url = `/api/providers/${encodeURIComponent(p.id)}`;
-  const act = async (f: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    setTest(null);
-    try {
-      await f();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-  const save = () =>
-    act(async () => {
-      const value = key;
-      setKey("");
-      await api("PUT", url, { key: value });
-      await reload();
-    });
-  return (
-    <div className="provider">
-      <div>
-        <strong>{p.name}</strong>{" "}
-        <Pill tone={p.set ? "ok" : "neutral"}>{p.set ? "set" : "not set"}</Pill>
-        {p.set && p.setAt != null && <span className="muted small"> {ago(p.setAt)}</span>}
-      </div>
-      <Input
-        type="password"
-        autoComplete="off"
-        placeholder={p.set ? "New key" : "Key"}
-        aria-label={`${p.name} key`}
-        value={key}
-        onChange={(e) => setKey(e.target.value)}
-      />
-      <Actions>
-        <Button disabled={busy || !key.trim()} onClick={save}>
-          {p.set ? "Replace" : "Save"}
-        </Button>
-        {p.set && (
-          <>
-            <Button
-              disabled={busy}
-              onClick={() =>
-                act(async () => {
-                  const r = await api<{ ok?: boolean; error?: string | null }>("POST", `${url}/test`);
-                  setTest(r.ok === false || r.error ? (r.error ?? "failed") : "ok");
-                })
-              }
-            >
-              Test
-            </Button>
-            <ConfirmButton
-              label="Remove"
-              question="Remove this key?"
-              disabled={busy}
-              onConfirm={() =>
-                act(async () => {
-                  await api("DELETE", url);
-                  await reload();
-                })
-              }
-            />
-          </>
-        )}
-      </Actions>
-      {test && <span className="muted small">{test}</span>}
-      {error && <FieldError>{error}</FieldError>}
-    </div>
   );
 }
 
@@ -749,8 +715,8 @@ function ServerControls() {
         <Hint
           text={
             info.reviewOnly
-              ? "Back to normal: every Ready card runs, Backlog is planned, standing goals fire."
-              : "Only cards sent back from Review (or retried) run. New Ready cards wait; no planning, no standing goals."
+              ? "Back to normal: every queued card runs, Backlog is planned, standing goals fire."
+              : "Only cards sent back from Review (or retried) run. New queued cards wait; no planning, no standing goals."
           }
         >
           <Button size="sm" disabled={busy} onClick={act(info.reviewOnly ? "/api/worker/all" : "/api/worker/review-only")}>

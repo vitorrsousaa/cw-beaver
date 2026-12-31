@@ -10,7 +10,7 @@ beaver run "add a --max-attempts flag to beaver run"
 
 What it does:
 
-1. Creates a git worktree for the task on a new branch, `beaver/<slug>`, under `.beaver/worktrees/`.
+1. Creates a git worktree for the task on a new branch under `.beaver/worktrees/`: the issue's key (`CWS-12`) for a card made from a Linear issue, `beaver/<slug>` for any other.
 2. Packs a small context: the repo's rules file (`AGENTS.md`, `CLAUDE.md`, `INDEX.md` or `index.md`), a generated map of the repository (updated for the task's worktree and capped at 32 KiB), plus any file named in the task.
 3. Runs the official Claude Code CLI in the worktree: `claude -p --output-format json --append-system-prompt <context>`.
 4. Runs the checks from `beaver.toml` (by default `cargo build`, `cargo clippy -- -D warnings`, `cargo test`).
@@ -29,6 +29,7 @@ The result stays on the branch for you to review and merge. A failed run leaves 
 Optional, at the repo root. Defaults shown:
 
 ```toml
+setup = []              # prepare the worktree before the agent starts; see below
 checks = ["cargo build", "cargo clippy -- -D warnings", "cargo test"]
 fixes = ["cargo fmt"]   # run before the checks on every attempt; failures ignored
 max_attempts = 3
@@ -44,6 +45,51 @@ keep_env = []   # see below
 ```
 
 Checks run with `sh -c` inside the worktree and stop at the first failure. Any command works, so non-Rust repos just list their own (`npm test`, `make check`…).
+
+A new worktree has only what git tracks, so dependencies are missing. `setup` runs in it at the start of every run, before the agent: `setup = ["npm ci"]`. Use commands that are quick when there is nothing to do, since a retried card runs them again. If one fails, the card fails with its error and no agent is called.
+
+### Gates
+
+`[gates]` holds rules on what a card may change. Beaver reads them from the diff itself, with no model involved, so an agent cannot talk its way past one. They run after every attempt, before `checks`, and again on the branch right before a merge or a pull request, which covers commits added after the run.
+
+```toml
+[gates]
+allow = ["apps/web/src/**"]           # a card changes only these; empty means any file
+block = ["apps/web/src/**/auth/**"]   # only a developer changes these, even inside allow
+max_files = 5                         # 0 means no limit
+max_lines = 100                       # added plus removed; 0 means no limit
+```
+
+| Gate | Fails when |
+|---|---|
+| `scope` | a changed file is outside `allow` or inside `block` |
+| `size` | the change is over `max_files` or `max_lines` |
+| `shortcuts` | an added line silences a tool: `@ts-ignore`, `eslint-disable`, `.only(`, `it.skip(`, `--no-verify`... Set `forbid` to replace the list |
+| `tests` | the change removes more test cases than it adds |
+| `secrets` | an added line looks like an access token or private key, or a `.env` file is added |
+
+A failed gate goes back to the agent like a failed check. If the task cannot be done within the rules, the agent is told to stop and ask the person. In a glob, `**` spans folders and each folder or file name takes at most one `*`.
+
+### Analysis before the first run
+
+`[triage]` has a read-only agent look at the code before a card's first run and say how hard the task is, so nobody pays for a run that could not end well.
+
+```toml
+[triage]
+enabled = true
+max_files = 3             # most files the task may need; the lower of this and [gates] max_files counts
+max_complexity = "low"    # low, medium or high
+rules = "Write in Portuguese."   # what else to look at, in your words
+# agent = "triage"        # built in; [agents.triage] replaces it, for another model for instance
+```
+
+The agent reports the complexity, the files it expects to change, about how many lines, and what would need a developer (a server change, a permission, a calculation, a shared component, a vague task). It does not decide. Beaver compares the report with `[triage]` and `[gates]`, and the card stops when any limit is passed, any file is outside `allow` or inside `block`, or the agent names something for a developer.
+
+- **It fits:** the card goes on to the run, and the gates still check the real change.
+- **It does not:** the card goes to **Needs a dev** with the reasons, and no code is written. Edit it, or answer in the card, and it is analysed again.
+- **No readable answer:** the card goes to Failed. Silence is never a yes.
+
+A card that already has a branch is not analysed, nor is one that fitted and whose text did not change. With `[branch] from`, the agent reads the newest commit of that branch, in a temporary checkout. The cost counts on the card and toward `max_cost_usd`.
 
 Rules you allow from a card's blocked-command list go to `.beaver/allow.toml` (same shape: `[agent] allowed_tools`, `[agents.<name>] allowed_tools`), a local file that is not committed and is added to the lists in beaver.toml.
 
@@ -125,6 +171,16 @@ beaver eval --outcomes [--days N]
 
 These are heuristics, not proof. A fix on the same file may be unrelated, and a revert or fix that does not say so in its message is missed. Reverts made by hand, and PR or squash merges (on a remote the landed sha changes), are not detected: only local merges and merge commits are covered.
 
+### Cost and waiting
+
+A project's Overview shows, from the board alone (the `flow` field of `GET /api/projects/{id}/overview`):
+
+- **Cost per delivered card**: what every card cost, failed ones included, over the cards in Done. A card merged through a GitHub pull request counts, unlike in the outcome metrics above.
+- **Mean time per stage**, over the cards that went through it, the open stage included. A card waiting for an answer is in its own stage (`question`), and so is one whose pull request is open (`pull_request`).
+- **The slowest stage**, Backlog aside.
+
+Time is recorded as a card changes stage, so a card made before this existed counts from its next change.
+
 ### Benchmark
 
 ```sh
@@ -190,25 +246,27 @@ The web app is where you organize and run the work. `beaver serve` manages sever
 | Column | What happens |
 |---|---|
 | Backlog | Drafts. Edit, reorder, nothing runs. |
-| Ready | The queue. A worker takes cards by priority, then from the top, up to `maxParallel` agents at once across all projects (Settings, default 2). |
-| Running | `beaver run` on the card's title and details. The card shows the agent's latest action; open it for the live feed. |
-| Review | Checks passed. Open the card for the diff, then Merge (into the branch checked out in the repo) or Discard back to the backlog. |
+| In progress | Queued cards wait here, with a dashed border and their place in line. A worker takes them by priority, then from the top, up to `maxParallel` agents at once across all projects (Settings, default 2), and does `beaver run` on the card's title and details. The card shows the agent's latest action; open it for the live feed. |
+| Review | The agent is done. Read the diff, then Merge (into the branch checked out in the repo) or Discard back to the backlog. With `land = "pr"` the pull request opens as soon as the card gets here, and the card shows its checks. |
+| Ready for QA | Only with `[qa]`. Every check of the pull request passed; a person tests it. See [Ready for QA](#ready-for-qa). |
+| Needs a dev | Only with `[triage]`. The analysis before the first run found the task too big or too sensitive. No code was written. See [Analysis before the first run](#analysis-before-the-first-run). |
 | Failed | Out of attempts, agent error, or the server stopped. Edit and Retry, or Discard. |
 | Done | Merged. |
 
-Drag cards between Backlog and Ready and within them; the other moves happen on their own or through the card's buttons. Each project also has a Config tab (its `beaver.toml`) and an Evals tab.
+Drag a Backlog card to In progress to queue it, a queued one back to Backlog, or within each to reorder; the other moves happen on their own or through the card's buttons. Each project also has a Config tab (its `beaver.toml`) and an Evals tab.
 
-**Keeping track of the team.** Every card has a number that never changes (`#12`, or `WEB-12` with `[board] prefix = "WEB"` in `beaver.toml`, also set in Config), shown on the card and used in its link (`#/p/<project>/t/12`). A card has a priority, P0 (urgent) to P3 (low), P2 by default: Ready and autopilot's Backlog planning go by priority first, then by the board's order, and a card dragged among cards of another priority takes theirs. A card can be an **epic**: it never runs and is not planned, it groups the cards whose parent it is (the planner's split-off cards stay under their card, so epic > task > subtask), shows how many are done, and moves to Done with its last card. The bar above the board searches by text or number, filters by priority, agent and epic, sorts by priority, newest or recently updated, and groups each column by epic. The **Team** view shows each agent and its load, what is running with its latest step, what comes next in Ready, what waits for you in Review, what failed, and each epic's progress.
+**Keeping track of the team.** Every card has a number that never changes (`#12`, or `WEB-12` with `[board] prefix = "WEB"` in `beaver.toml`, also set in Config), shown on the card and used in its link (`#/p/<project>/t/12`). A card has a priority, P0 (urgent) to P3 (low), P2 by default: the queue and autopilot's Backlog planning go by priority first, then by the board's order, and a card dragged among cards of another priority takes theirs. A card can be an **epic**: it never runs and is not planned, it groups the cards whose parent it is (the planner's split-off cards stay under their card, so epic > task > subtask), shows how many are done, and moves to Done with its last card. The bar above the board searches by text or number, filters by priority, agent and epic, sorts by priority, newest or recently updated, and groups each column by epic. The **Team** view shows each agent and its load, what is running with its latest step, what comes next in the queue, what waits for you in Review, what failed, and each epic's progress.
 
-**Cards that share files wait for each other.** A card's `touches` are the files or folders it is expected to change. The planner sets them; when a card reaches Ready with none, beaver predicts them from the files its text names and the files whose indexed symbols (`fn`, `struct`, `enum`, `trait`) it mentions, at most 8. A Ready card whose `touches` overlap those of a Running card in the same project does not start; the board card and its panel say `Waiting for #N: shares <files>` until that card leaves Running. The reason is computed on every read (`waitingOn` in the task JSON) and never stored.
+**Cards that share files wait for each other.** A card's `touches` are the files or folders it is expected to change. The planner sets them; when a card is queued with none, beaver predicts them from the files its text names and the files whose indexed symbols (`fn`, `struct`, `enum`, `trait`) it mentions, at most 8. A queued card whose `touches` overlap those of a Running card in the same project does not start; the board card and its panel say `Waiting for #N: shares <files>` until that card leaves Running. The reason is computed on every read (`waitingOn` in the task JSON) and never stored.
 
 Each card is a conversation. It holds your messages, the planner's spec, a summary of each run, the reviewer's comments and every status change, and shows what the agent is doing while it runs. What you type goes to whoever holds the card:
 
 | Column | Your message |
 |---|---|
 | Backlog | Goes to the planner, which rewrites the card. |
-| Ready | Is added to the card's details. |
-| Review | Is a change request: the agent continues on the same branch. |
+| In progress, queued | Is added to the card's details. |
+| Review, Ready for QA | Is a change request: the agent continues on the same branch, and its new commits go to the same pull request. |
+| Needs a dev | Is added to the card's details, and the code is analysed again. |
 | Failed | Tells the agent what to fix, on the same branch. |
 
 On a phone the board shows one column at a time, and a card opens full screen.
@@ -234,8 +292,8 @@ By default every card stops at a person twice: someone queues it, and someone me
 max_cost_usd = 3          # stop a card once its runs cost this much (0: no cap)
 
 [autopilot]
-queue = true              # cards the planner wrote, and their subtasks, go straight to Ready
-plan = true               # when Ready runs dry, plan the next Backlog card by priority (one at a time; needs queue; never an epic)
+queue = true              # cards the planner wrote, and their subtasks, go straight to the queue
+plan = true               # when the queue runs dry, plan the next Backlog card by priority (one at a time; needs queue; never an epic)
 land = "merge"            # "merge": merge a card on its own once checks pass and the reviewer approves; "pr": open a GitHub pull request instead
 answer_after_minutes = 30 # a card waiting for answers takes the suggested ones after this long (absent: waits for a person)
 
@@ -247,19 +305,19 @@ timeout_minutes = 45      # stop one agent call after this long (0: never)
 idle_minutes = 10         # stop it when it prints nothing for this long: stuck
 ```
 
-With `plan = true` the Backlog is the to-do list: whenever a worker slot is free and Ready is empty, the planner takes the top Backlog card that nobody touched yet (no runs, no error, not split off another card), one card at a time across all projects, and queues it. Planning keeps pace with the work instead of planning everything up front, so reorder the Backlog to set the priority. A card the planner fails on keeps its error and is skipped; write to it to plan it again.
+With `plan = true` the Backlog is the to-do list: whenever a worker slot is free and the queue is empty, the planner takes the top Backlog card that nobody touched yet (no runs, no error, not split off another card), one card at a time across all projects, and queues it. Planning keeps pace with the work instead of planning everything up front, so reorder the Backlog to set the priority. A card the planner fails on keeps its error and is skipped; write to it to plan it again.
 
-**Asking.** When the brief does not answer a decision that changes the work, the planner or an implementing agent ends its answer with an `ASK:` line, a JSON array of up to five questions (`id`, `text`, `why`, `options`, `suggested`, `multi`, `free_text`, like the chat's). The card then waits: a planner card stays in Backlog and an agent card stays in Ready, both skipped by the worker and by autopilot planning, while other cards keep running. No checks run and nothing is committed. beaver posts the questions on the card and sends one push notification, `<project> needs you`. Answer with `POST /api/tasks/{id}/answer` and `{"answers": [{"id": "...", "text": "..."}]}` (every question, no empty answer; 409 if the card is not waiting). A planner card is planned again with the answers in its request; an agent card goes first in Ready and continues on its branch and session with the answers as Q and A lines. With `answer_after_minutes`, a card nobody answered in that long takes each question's `suggested` option (or "Use your best judgment and say what you chose."), says so on the card, and continues; `0` answers on the next tick.
+**Asking.** When the brief does not answer a decision that changes the work, the planner or an implementing agent ends its answer with an `ASK:` line, a JSON array of up to five questions (`id`, `text`, `why`, `options`, `suggested`, `multi`, `free_text`, like the chat's). The card then waits: a planner card stays in Backlog and an agent card stays in the queue, both skipped by the worker and by autopilot planning, while other cards keep running. No checks run and nothing is committed. beaver posts the questions on the card and sends one push notification, `<project> needs you`. Answer with `POST /api/tasks/{id}/answer` and `{"answers": [{"id": "...", "text": "..."}]}` (every question, no empty answer; 409 if the card is not waiting). A planner card is planned again with the answers in its request; an agent card goes first in the queue and continues on its branch and session with the answers as Q and A lines. With `answer_after_minutes`, a card nobody answered in that long takes each question's `suggested` option (or "Use your best judgment and say what you chose."), says so on the card, and continues; `0` answers on the next tick.
 
 `land = "merge"` merges into the branch checked out in the repository. To review the night's work in the morning, check out an integration branch (say `beaver/integration`) before you leave and merge that one yourself.
 
-`land = "pr"` pushes the card's branch to `origin` and opens a pull request with the `gh` CLI (log in with `gh auth login`) instead of merging. The card stays in Review with a link to the PR, and its branch is kept. When the PR is merged on GitHub, beaver notices (it checks every minute) and moves the card to Done. Reviewing the PR happens on GitHub.
+`land = "pr"` pushes the card's branch to `origin` and opens a pull request with the `gh` CLI (log in with `gh auth login`) as soon as the card reaches Review, whatever the reviewer agent said: the pull request is where people review. The card stays in Review with a link to it. A later change request pushes its commits to the same pull request. Beaver never merges it: once it is merged on GitHub, the card moves to Done and its branch and worktree here are removed (checked once a minute).
 
 Limits that keep it safe to leave running:
 
 - **Budget for 24 hours** (Settings): once agents spent this much across all projects, no new card starts until older spending rolls off. Running cards finish. Spending is recorded in `~/.beaver/spend.jsonl`.
-- **Usage limits**: when the `claude` CLI reports the plan's usage or rate limit, the card goes back to Ready (it was not its fault) and the worker starts nothing until the reset, or backs off 15, 30, then 60 minutes when the reset time is unknown. The board shows the pause and a Resume now button.
-- **Restarts**: on autopilot, a card that was running when the server stopped goes back to Ready; otherwise it goes to Failed for a person to look at.
+- **Usage limits**: when the `claude` CLI reports the plan's usage or rate limit, the card goes back to the queue (it was not its fault) and the worker starts nothing until the reset, or backs off 15, 30, then 60 minutes when the reset time is unknown. The board shows the pause and a Resume now button.
+- **Restarts**: on autopilot, a card that was running when the server stopped goes back to the queue; otherwise it goes to Failed for a person to look at.
 
 The board shows an Autopilot chip on projects that have it, and whatever is holding the worker back.
 
@@ -275,9 +333,49 @@ project = "App"        # optional: only issues in this project
 label = "beaver"         # optional: only issues with this label
 done = true            # move the issue to done when its card lands (default false)
 done_state = "Shipped" # optional: name of the done state; else the team's first completed state
+states = ["Ready to Start"] # optional: only issues in these states are listed and imported
+read_only = true       # never comment on an issue nor move it (cannot go with done)
+required = true        # a card runs only if it was made from an issue
 ```
 
+**One issue at a time.** New task has a Linear task field: pick an issue from the list, or paste a key (`CWS-12`) or a link, and press Pull. The form is filled with the issue's title and description, which you can edit before queuing. The same is `POST /api/tasks` with `"issue": "CWS-12"`. beaver refuses an issue of another team, a closed one, one assigned to someone who is not the owner of the API key, and one already on the board.
+
 The API key is never in `beaver.toml`. beaver reads `BEAVER_LINEAR_API_KEY`, else the file `linear_api_key` in beaver's home (`~/.beaver`, or `BEAVER_HOME`), which is written with mode 0600. In the web app, the project's Config screen shows a Tracker section (only when `[tracker]` is set) with `Key stored` or `No key`, a password field that saves or replaces the key (it is never shown back), and an `Import issues` button that answers `Imported N, skipped M`. Issues already on the board are skipped. Cards from Linear link back to the issue in their panel.
+
+## Branch and commits
+
+```toml
+[branch]
+from = "origin/main"   # fetched before each new card; unset: the commit checked out in the project's folder
+
+[commit]
+conventional = true    # type(CWS-12): subject, in English
+check = "node_modules/.bin/commitlint"  # optional: reads the message on stdin, runs in the card's worktree
+```
+
+A card made from an issue gets the issue's key as its branch (`CWS-12`; `CWS-12-2` when that branch exists here or in the remote). Any other card keeps `beaver/<slug>`.
+
+With `conventional`, the agent ends with a `COMMIT:` and a `SUMMARY:` line and beaver writes the message from them: the issue is the scope, the summary is the body. A `commit` gate checks the type, the length and that the subject is plain English, then runs `check`; a refused message goes back to the agent like any failed check, and counts as an attempt. The pull request takes its title from the first commit and its text from the issue, the summary and the files changed.
+
+## Ready for QA
+
+```toml
+[autopilot]
+land = "pr"
+
+[qa]
+enabled = true                                     # needs land = "pr"
+label = "ephemeral-env"                            # optional: added to the pull request when the card gets there
+url = "https://app-{issue}.preview.example.com"    # optional: shown on the card; {issue} is the key in lowercase
+test_dir = "~/Code/qa-tools"                       # optional, with test_prompt: gives the card a Test button
+test_prompt = "Test {issue} at {url}. The pull request is {pr}, on branch {branch}."
+```
+
+beaver looks at the pull request of each Review card once a minute and shows on the card how many checks finished. When all of them passed (skipped ones count) in two looks in a row, on the same commit and with no conflict, the card moves to Ready for QA and the label is added, for projects whose CI brings up a test environment from a label. A failed check is said once in the conversation and the card stays in Review.
+
+If the reviewer agent still has comments, the card waits in Review even with every check green: ask for the changes, or press **Send to QA**.
+
+With `test_dir` and `test_prompt`, a card in Ready for QA has a **Test** button. It opens a terminal in `test_dir` with a Claude Code session that starts from `test_prompt`, so a person can sign in, follow the test and decide what is posted. `{issue}`, `{url}`, `{pr}` and `{branch}` come from the card, and a card that lacks one of them says which. Before opening, beaver checks that `url` answers. The button only shows in a browser on the machine beaver runs on. beaver does not read the result: merge the pull request, or say on the card what failed and send it back.
 
 ## Triggers: GitHub and Slack
 
@@ -613,7 +711,7 @@ What was checked about where the CLI keeps its login (on one macOS host, only lo
 - **Per-card networks.** With `services`, each card gets its own compose project, `beaver-<project>-<slug>`, and so its own network (`<project>_default`). Two cards running at once each have their own `db`; their ports never collide, because services are reached by name inside that network and not through host ports. Your own local postgres on 5432 is not touched, and a service that does publish a port may bind a free local port of your choosing without affecting other cards.
 - **When things are removed.** The container and the card's compose project, with its volumes (`down -v`), are removed when the run ends, when the card lands (merged) or is discarded, and for any leftover found at server start, such as after a crash. A card paused by a usage limit and resumed has its container replaced by a fresh one.
 - **Network modes.** `network = "open"` (the default) leaves the container's network as docker makes it. `"allowlist"` sends its traffic through a proxy container (`proxy_image`) beside it, which lets only `allow_hosts` and their subdomains through and logs every request. `"none"` gives it no network.
-- **Denied hosts.** With `"allowlist"`, before the container is removed beaver reads the proxy's access log and writes one `egress` event per host to the run log (`host`, `allowed`, `count`); when docker or the proxy cannot be read, it writes none. The card lists the hosts that were denied under "Blocked hosts", each with how many times and an **Allow host** button (`POST /api/tasks/{id}/allow-host` with `{"host": "example.com"}`). Allowing adds the host to `[env] allow_hosts` in `.beaver/allow.toml` (local, not committed; beaver.toml is not touched), and a card whose last run was blocked goes back to Ready to continue on its branch, with the note `<host> is now allowed; continue where you stopped.`, as allowing a blocked command does. Cards without `[env]` show no hosts.
+- **Denied hosts.** With `"allowlist"`, before the container is removed beaver reads the proxy's access log and writes one `egress` event per host to the run log (`host`, `allowed`, `count`); when docker or the proxy cannot be read, it writes none. The card lists the hosts that were denied under "Blocked hosts", each with how many times and an **Allow host** button (`POST /api/tasks/{id}/allow-host` with `{"host": "example.com"}`). Allowing adds the host to `[env] allow_hosts` in `.beaver/allow.toml` (local, not committed; beaver.toml is not touched), and a card whose last run was blocked goes back to the queue to continue on its branch, with the note `<host> is now allowed; continue where you stopped.`, as allowing a blocked command does. Cards without `[env]` show no hosts.
 - **The shared cache survives.** The `cache` volumes are named per project, not per card, and are never removed by beaver. That is the point (the second card does not download crates again). Delete one yourself when it grows or goes stale: `docker volume ls --filter name=beaver-cache-` and `docker volume rm <name>`.
 
 ### macOS setup
@@ -658,7 +756,7 @@ heavy = "opus"
 A product that spans several repositories (an API, a web app, a shared library) is a **group**: a name, the projects in it, and optionally a `root` folder above them. A project is in at most one group. Create one, or move a project in or out, from a project's menu in the sidebar; groups are listed by `GET /api/groups`, each with its member projects and its spend over 24 hours. Removing a group only clears the membership: the projects and their cards stay.
 
 - **Shared context files.** The group's context files (`AGENTS.md`, `CLAUDE.md` and the like, looked for under its `root` and editable per group) are given to the agents of every member project, so the rules of the product are written once.
-- **Cross-repo `depends_on`.** A card can depend on a card of another project in the same group, by number. It waits in Ready until that card is Done, as it does for a card of its own board; if the other card fails, it says so.
+- **Cross-repo `depends_on`.** A card can depend on a card of another project in the same group, by number. It waits in the queue until that card is Done, as it does for a card of its own board; if the other card fails, it says so.
 - **The combined board.** Open a group's "Combined board" in the sidebar (`#/g/<groupId>`): the cards of every member project in one board, each with a chip naming its project. A Project filter narrows it to one member. The bar above shows the group's total spend over 24 hours and each member's own. Each project's own board (`#/p/<projectId>`) works as before.
 
 Out of scope, on purpose:

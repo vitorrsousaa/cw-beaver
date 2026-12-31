@@ -11,12 +11,23 @@ pub const FILE_NAME: &str = "beaver.toml";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Shell commands that prepare the worktree, such as installing
+    /// dependencies. They run at the start of every run, before the agent, so
+    /// they should be quick when there is nothing to do. A failure stops the
+    /// run before the agent is called.
+    pub setup: Vec<String>,
     /// Shell commands that must all succeed for a step to count as done.
     pub checks: Vec<String>,
     /// Shell commands run before the checks on every attempt, such as a
     /// formatter, so the agent never spends turns on what a tool can fix.
     /// Their failures are ignored; the checks decide.
     pub fixes: Vec<String>,
+    /// Rules on what the agent may change, read from the diff (`[gates]`).
+    /// Unset: none.
+    pub gates: Option<crate::gates::GatesConfig>,
+    /// Reads the code before a card's first run and says whether the task
+    /// fits this board.
+    pub triage: crate::triage::TriageConfig,
     /// How many times the agent may try before the run gives up.
     pub max_attempts: u32,
     pub agent: AgentConfig,
@@ -72,6 +83,12 @@ pub struct Config {
     pub terminal: Option<String>,
     /// An issue tracker to import cards from. Absent means disabled.
     pub tracker: Option<Tracker>,
+    /// Where a card's branch starts.
+    pub branch: BranchConfig,
+    /// How the commits of a card are written.
+    pub commit: CommitConfig,
+    /// The Ready for QA column.
+    pub qa: QaConfig,
     /// Where cards come from besides the board.
     pub triggers: Triggers,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
@@ -705,12 +722,63 @@ pub struct Tracker {
     /// Only issues with this label.
     #[serde(default)]
     pub label: Option<String>,
+    /// Only issues in these states (by name), such as `Ready to Start`. Empty
+    /// means every open one.
+    #[serde(default)]
+    pub states: Vec<String>,
+    /// Only read the tracker: no comment and no state change, ever.
+    #[serde(default)]
+    pub read_only: bool,
+    /// A card reaches Ready only when it came from an issue.
+    #[serde(default)]
+    pub required: bool,
     /// Move the issue to the done state when its card lands.
     #[serde(default)]
     pub done: bool,
     /// The name of the done state; the team's first completed state if unset.
     #[serde(default)]
     pub done_state: Option<String>,
+}
+
+/// `[branch]`: where a card's branch starts.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BranchConfig {
+    /// A remote branch, such as `origin/main`, fetched before each new card.
+    /// Unset: the commit checked out in the project's folder.
+    pub from: Option<String>,
+}
+
+/// `[commit]`: how the commits of a card are written.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommitConfig {
+    /// Conventional Commits in English, `type(ISSUE-1): subject`, with the
+    /// type and subject written by the agent.
+    pub conventional: bool,
+    /// A command that reads the message on stdin and fails when it breaks the
+    /// project's own rules. Runs in the card's worktree.
+    pub check: Option<String>,
+}
+
+/// `[qa]`: the Ready for QA column, for cards that land by pull request.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QaConfig {
+    /// Move a card there once every check of its pull request passed.
+    pub enabled: bool,
+    /// The pull request label that brings up the test environment, added when
+    /// the card gets there.
+    pub label: Option<String>,
+    /// The test environment's address; `{issue}` is the card's issue key in
+    /// lowercase.
+    pub url: Option<String>,
+    /// The folder the **Test** button starts a Claude Code session in (`~/`
+    /// is the person's home). Set together with `test_prompt`; unset: no button.
+    pub test_dir: Option<String>,
+    /// What that session is asked. `{issue}`, `{url}`, `{pr}` and `{branch}`
+    /// are filled in from the card.
+    pub test_prompt: Option<String>,
 }
 
 /// `[triggers]`: sources that create Backlog cards on their own.
@@ -811,7 +879,8 @@ pub struct Autopilot {
     /// queue runs dry, top of the Backlog first. Needs `queue`.
     pub plan: bool,
     /// What happens when a card passes: wait in Review for a person, merge
-    /// on its own when the reviewer approved, or open a GitHub pull request.
+    /// on its own when the reviewer approved, or open a GitHub pull request
+    /// as soon as it reaches Review.
     pub land: Land,
     /// After a merge, push the branch to the remote (`auto`), only when
     /// someone presses Push (`manual`), or never show it (`off`).
@@ -915,6 +984,18 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
                      a coding agent can finish in one go: what to change, where (files and \
                      symbols), and how to tell it is done. You read the repository but do not \
                      edit it."
+                .into(),
+            permission_mode: Some("default".into()),
+            allowed_tools: read_only,
+            sandbox: Some(false),
+            ..Profile::default()
+        }),
+        "triage" => Some(Profile {
+            description: "Reads the code and says how hard a card is before anyone writes any"
+                .into(),
+            prompt: "You analyse a task before any code is written. People who do not write code \
+                     hand small changes to a coding agent here, and you say what the task would \
+                     change and how hard it is. You read the repository but do not edit it."
                 .into(),
             permission_mode: Some("default".into()),
             allowed_tools: read_only,
@@ -1070,12 +1151,15 @@ impl Approver {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            setup: Vec::new(),
             checks: vec![
                 "cargo build".into(),
                 "cargo clippy -- -D warnings".into(),
                 "cargo test".into(),
             ],
             fixes: vec!["cargo fmt".into()],
+            gates: None,
+            triage: crate::triage::TriageConfig::default(),
             max_attempts: 3,
             agent: AgentConfig::default(),
             agents: BTreeMap::new(),
@@ -1099,6 +1183,9 @@ impl Default for Config {
             editor: None,
             terminal: None,
             tracker: None,
+            branch: BranchConfig::default(),
+            commit: CommitConfig::default(),
+            qa: QaConfig::default(),
             triggers: Triggers::default(),
             role: None,
             local_allow: BTreeMap::new(),
@@ -1180,6 +1267,16 @@ impl Config {
             config.brief = DEFAULT_BRIEF.into();
         }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
+        if let Some(g) = &config.gates {
+            g.validate()?;
+        }
+        if config.triage.enabled {
+            anyhow::ensure!(
+                config.profile(&config.triage.agent).is_some(),
+                "triage.agent: unknown agent profile \"{}\"",
+                config.triage.agent
+            );
+        }
         check_effort("agent.effort", &config.agent.effort)?;
         for (name, p) in &config.agents {
             check_effort(&format!("agents.{name}.effort"), &p.effort)?;
@@ -1220,7 +1317,26 @@ impl Config {
                 t.kind
             );
             anyhow::ensure!(!t.team.trim().is_empty(), "tracker.team cannot be empty");
+            anyhow::ensure!(
+                !(t.read_only && t.done),
+                "tracker.read_only and tracker.done cannot both be on"
+            );
         }
+        if let Some(from) = &config.branch.from {
+            anyhow::ensure!(
+                from.split_once('/')
+                    .is_some_and(|(r, b)| !r.is_empty() && !b.is_empty() && !r.starts_with('-')),
+                "branch.from must be a remote branch, such as \"origin/main\""
+            );
+        }
+        anyhow::ensure!(
+            !config.qa.enabled || config.autopilot.land == Land::Pr,
+            "[qa] needs [autopilot] land = \"pr\": the checks it waits for run on the pull request"
+        );
+        anyhow::ensure!(
+            config.qa.test_dir.is_some() == config.qa.test_prompt.is_some(),
+            "[qa] test_dir and test_prompt go together: where the test session starts and what it is asked"
+        );
         if let Some(e) = &mut config.env {
             if let Some(a) = e.agent_home.take() {
                 let a = a.trim();
@@ -2226,6 +2342,7 @@ provider = "openai"
         assert_eq!(c.max_attempts, 3);
         assert_eq!(c.checks[1], "cargo clippy -- -D warnings");
         assert_eq!(c.fixes, vec!["cargo fmt"]);
+        assert!(c.setup.is_empty());
         assert_eq!(c.agent.command, "claude");
         assert_eq!(c.agent.kind, AgentKind::Claude);
     }

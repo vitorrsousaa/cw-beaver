@@ -89,7 +89,7 @@ export function Logs({
             },
             {
               value: "ready",
-              label: "Card in Ready",
+              label: "Card in the queue",
               hint: "Each new error becomes a card that starts on its own.",
             },
             {

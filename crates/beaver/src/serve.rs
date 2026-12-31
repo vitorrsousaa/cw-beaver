@@ -17,7 +17,9 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::agent;
 use crate::approvals::{self, Step};
 use crate::assistant::{self, Action, Sessions};
-use crate::board::{self, Board, ChatEntry, Column, Kind, RouteRecord, Source, Task};
+use crate::board::{
+    self, Board, ChatEntry, CheckState, Column, Kind, PrChecks, RouteRecord, Source, Task,
+};
 use crate::config::{self, AskMode, Config, RouteRole};
 use crate::container;
 use crate::deploy;
@@ -35,6 +37,7 @@ use crate::routing;
 use crate::run::{self, Status};
 use crate::runs;
 use crate::secrets;
+use crate::triage;
 use crate::update;
 use crate::verify;
 
@@ -516,7 +519,7 @@ impl App {
                             "The server stopped while this ran. Continuing on its branch."
                         } else {
                             clear_branch(&p, &mut t)?;
-                            "The server stopped while this ran. Back in Ready to start over."
+                            "The server stopped while this ran. Back in the queue to start over."
                         };
                         if let Some(notes) = t.pending.take() {
                             resend(&board, &mut t, notes);
@@ -1165,7 +1168,7 @@ impl App {
         comments: Option<Vec<gh::Comment>>,
         check_ci: bool,
     ) {
-        let Some(url) = t.pr_url.clone().filter(|_| t.column == Column::Review) else {
+        let Some(url) = t.pr_url.clone().filter(|_| t.column.with_person()) else {
             return;
         };
         // `gh` is a network round trip: no lock while it runs.
@@ -1357,7 +1360,7 @@ impl App {
         let Some(mut t) = board.get(id)? else {
             return Ok(());
         };
-        if t.column != Column::Review || t.pr_url.as_deref() != Some(url) {
+        if !t.column.with_person() || t.pr_url.as_deref() != Some(url) {
             return Ok(());
         }
         if !found.requests.is_empty() {
@@ -1414,8 +1417,9 @@ impl App {
         }
     }
 
-    /// Checks every Review card with an open pull request and lands the
-    /// ones GitHub has merged, the same way a local merge does.
+    /// Checks every card with an open pull request and lands the ones GitHub
+    /// has merged, the same way a local merge does. With `[qa]`, a Review card
+    /// whose checks all passed moves to Ready for QA.
     fn check_prs(&self) -> Result<()> {
         {
             let mut last = self.pr_checked.lock().unwrap();
@@ -1433,22 +1437,41 @@ impl App {
                 match Board::open(&p.path).list() {
                     Ok(tasks) => candidates.extend(tasks.into_iter().filter_map(|t| {
                         let url = t.pr_url.clone()?;
-                        (t.column == Column::Review).then(|| (p.clone(), t.id, url))
+                        t.column
+                            .with_person()
+                            .then(|| (p.clone(), t.id, url, t.column))
                     })),
                     Err(e) => eprintln!("beaver serve: checking PRs of {}: {e:#}", p.name),
                 }
             }
         }
-        for (p, id, url) in candidates {
-            if !matches!(gh::pr_state(&p.path, &url), Ok(s) if s == "MERGED") {
-                continue;
+        for (p, id, url, column) in candidates {
+            let watched =
+                column == Column::Review && Config::load(&p.path).is_ok_and(|c| c.qa.enabled);
+            let state = if watched {
+                inbox::fetch(&url).map(|s| {
+                    if s.state == "OPEN" {
+                        self.track_checks(&p, &id, &url, s.progress());
+                    }
+                    s.state
+                })
+            } else {
+                gh::pr_state(&p.path, &url)
+            };
+            match state {
+                Ok(s) if s == "MERGED" => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    errlog::error_of("pull request", &e);
+                    continue;
+                }
             }
             let _g = self.lock.lock().unwrap();
             let board = Board::open(&p.path);
             let Ok(Some(mut t)) = board.get(&id) else {
                 continue;
             };
-            if t.column != Column::Review || t.pr_url.as_deref() != Some(url.as_str()) {
+            if !t.column.with_person() || t.pr_url.as_deref() != Some(url.as_str()) {
                 continue;
             }
             match complete_via_pr(&p, &board, &mut t) {
@@ -1457,6 +1480,117 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Keeps on the card where its checks stand, tells the person when one
+    /// fails, and sends the card to QA when all passed.
+    fn track_checks(&self, p: &Project, id: &str, url: &str, now: PrChecks) {
+        let passed_twice = {
+            let _g = self.lock.lock().unwrap();
+            let board = Board::open(&p.path);
+            let Ok(Some(mut t)) = board.get(id) else {
+                return;
+            };
+            if t.column != Column::Review || t.pr_url.as_deref() != Some(url) {
+                return;
+            }
+            if t.pr_checks.as_ref() == Some(&now) {
+                // The same result on two looks a minute apart: GitHub starts
+                // some checks only after others, so one look is not enough.
+                now.state == CheckState::Passed && !reviewer_objects(&t)
+            } else {
+                let told = t
+                    .pr_checks
+                    .as_ref()
+                    .is_some_and(|c| (&c.head, &c.failing) == (&now.head, &now.failing));
+                let note = match now.state {
+                    CheckState::Failed if !told => Some(format!(
+                        "The pull request is not ready for QA: {}. {url}",
+                        now.failing.join(", ")
+                    )),
+                    CheckState::Passed if reviewer_objects(&t) => Some(
+                        "Every check passed, but the reviewer still has comments. Ask for the \
+                         changes, or press Send to QA to go on without them."
+                            .to_string(),
+                    ),
+                    _ => None,
+                };
+                t.pr_checks = Some(now);
+                if let Err(e) = board.save(&mut t) {
+                    errlog::error_of("pull request", &e);
+                }
+                if let Some(note) = note {
+                    let _ = board.post(id, &ChatEntry::new("beaver", "status", note));
+                }
+                false
+            }
+        };
+        if passed_twice {
+            if let Err(Fail(_, msg)) = self.send_to_qa(id) {
+                errlog::error("pull request", "could not send the card to QA", &msg);
+            }
+        }
+    }
+
+    /// Moves a Review card whose checks passed to Ready for QA and asks for
+    /// its test environment, by putting the label on the pull request.
+    fn send_to_qa(&self, id: &str) -> Reply {
+        let (p, t, qa) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, board, mut t) = self.task(id)?;
+            let qa = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?.qa;
+            if !qa.enabled {
+                return Err(conflict("this project has no [qa] in beaver.toml"));
+            }
+            if t.column != Column::Review {
+                return Err(conflict("only a card in Review goes to QA"));
+            }
+            if !matches!(&t.pr_checks, Some(c) if c.state == CheckState::Passed) {
+                return Err(conflict(
+                    "the checks of the pull request have not passed yet",
+                ));
+            }
+            t.column = Column::ReadyForQa;
+            t.order = board.next_order(Column::ReadyForQa)?;
+            board.save(&mut t)?;
+            board.post(
+                id,
+                &ChatEntry::new("beaver", "status", "Every check passed. Ready for QA."),
+            )?;
+            (p, t, qa)
+        };
+        // `gh` is a network round trip: no lock while it runs.
+        if let (Some(label), Some(url)) = (&qa.label, &t.pr_url) {
+            let entry = match gh::add_label(&p.path, url, label) {
+                Ok(()) => {
+                    let address = qa_address(&qa, &t)
+                        .map(|a| format!(" It will be at {a}"))
+                        .unwrap_or_default();
+                    ChatEntry::new(
+                        "beaver",
+                        "status",
+                        format!(
+                            "Asked for the test environment (label \"{label}\" on the pull \
+                             request).{address}"
+                        ),
+                    )
+                }
+                Err(e) => ChatEntry::new(
+                    "beaver",
+                    "error",
+                    format!(
+                        "Could not ask for the test environment. Add the label \"{label}\" to \
+                         the pull request by hand: {e:#}"
+                    ),
+                ),
+            };
+            let _ = Board::open(&p.path).post(id, &entry);
+        }
+        if self.reg.settings().is_ok_and(|s| s.notifications_enabled) {
+            self.reg
+                .notify_push(&format!("{} is ready for QA", p.name), &t.title);
+        }
+        Ok(json!(t))
     }
 
     /// A restart waits for every agent, planner and chat reply to finish, so
@@ -1756,7 +1890,156 @@ impl App {
         )
     }
 
+    /// Analyses a card before its first run: the card to go on with, or
+    /// `None` when it stops here (it needs a developer, the analysis failed or
+    /// was stopped, or it waits for the usage limit) and has already moved.
+    fn triage_task(&self, p: &Project, task: &Task) -> Option<Task> {
+        let board = Board::open(&p.path);
+        let say = |kind: &str, text: &str| {
+            let _ = board.post(&task.id, &ChatEntry::new("beaver", kind, text));
+        };
+        say(
+            "status",
+            "Reading the code to see whether this task fits, before writing any.",
+        );
+        let cancel = self.cancels.lock().unwrap().get(&task.id).cloned();
+        let outcome = Config::load(&p.path).and_then(|cfg| {
+            triage::run(
+                &p.path,
+                &task.id,
+                &task.prompt(),
+                &cfg,
+                cancel.as_ref(),
+                &mut |log| {
+                    let name = log.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let _ = self.update(p, &task.id, |t| t.runs.extend(name));
+                },
+                &mut |line| self.note_line(&task.id, line),
+            )
+        });
+        self.live.lock().unwrap().remove(&task.id);
+        let (mut tokens, mut cost) = (0, 0.0);
+        if let Ok(o) = &outcome {
+            (tokens, cost) = (o.agent.usage.total(), o.agent.total_cost_usd);
+            let _ = self.reg.spend(&p.id, "triage", cost);
+        }
+        let mut found = None;
+        let mut column = Column::Failed;
+        let mut error = None;
+        let stopped = cancel.is_some_and(|c| c.is_set());
+        if stopped {
+            if board.get(&task.id).ok().flatten().is_some_and(|t| t.paused) {
+                column = Column::Ready;
+                say("status", "Paused. Resume starts the analysis again.");
+            } else {
+                error = Some(run::STOPPED.to_string());
+                say("error", "Stopped by you.");
+            }
+        } else {
+            match outcome {
+                Ok(o) => match (
+                    &o.triage,
+                    agent::limit_hit(&o.agent, crate::runlog::now_ms() as u64),
+                ) {
+                    (Some(tr), _) => {
+                        column = if tr.fits {
+                            Column::Running
+                        } else {
+                            Column::NeedsDev
+                        };
+                        let run = o.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                        let _ = board.post(
+                            &task.id,
+                            &ChatEntry::new("analysis", "analysis", tr.message())
+                                .with_meta(json!({ "run": run })),
+                        );
+                        found = o.triage;
+                    }
+                    (None, Some(reset)) => {
+                        let until = self.pause_for(reset.unwrap_or(0), o.agent.result.clone());
+                        note_limit_in_chat(p, until);
+                        column = Column::Ready;
+                        let _ = board.post(
+                            &task.id,
+                            &ChatEntry::new(
+                                "beaver",
+                                "status",
+                                "Hit the Claude usage limit while reading the code. Back in the queue; beaver starts it again after the reset.",
+                            )
+                            .with_meta(json!({ "resumeAt": until })),
+                        );
+                    }
+                    // No answer is not a yes: the card stops here.
+                    (None, None) => error = Some(o.error()),
+                },
+                Err(e) => error = Some(format!("{e:#}")),
+            }
+            if let Some(e) = &error {
+                say("error", e);
+            }
+        }
+        let mut next = None;
+        let _ = self.update(p, &task.id, |t| {
+            t.tokens += tokens;
+            t.cost_usd += cost;
+            if found.is_some() {
+                t.triage = found;
+            }
+            t.error = error;
+            if column == Column::Running {
+                next = Some(t.clone());
+                return;
+            }
+            t.column = column;
+            if column == Column::NeedsDev {
+                if let Ok(o) = board.next_order(Column::NeedsDev) {
+                    t.order = o;
+                }
+            }
+            // Notes left meanwhile change the task, so it is read again. A
+            // card a person stopped stays where they left it.
+            if !stopped {
+                if let Some(notes) = t.pending.take() {
+                    resend(&board, t, notes);
+                }
+            }
+        });
+        if next.is_none() {
+            if column == Column::NeedsDev
+                && self.reg.settings().is_ok_and(|s| s.notifications_enabled)
+            {
+                self.reg
+                    .notify_push(&format!("{} needs a developer", p.name), &task.title);
+            }
+            self.forget_run(&task.id);
+        }
+        next
+    }
+
     fn run_task(&self, p: &Project, task: &Task) {
+        // Only before any code: a card with a branch goes on with it, and one
+        // already found to fit is not read twice.
+        let fits = |t: &Task| {
+            t.triage
+                .as_ref()
+                .is_some_and(|tr| tr.fits && tr.of == triage::fingerprint(&t.prompt()))
+        };
+        let analysed;
+        let task = if task.branch.is_none()
+            && !fits(task)
+            && Config::load(&p.path)
+                .is_ok_and(|c| c.triage.enabled && needs_issue(&c, &task.source).is_ok())
+        {
+            match self.triage_task(p, task) {
+                Some(t) => {
+                    analysed = t;
+                    &analysed
+                }
+                None => return,
+            }
+        } else {
+            task
+        };
         // A change request, or a run resumed after a restart, continues on
         // the branch the card already has.
         let existing = match (&task.worktree, &task.branch, &task.base) {
@@ -1791,9 +2074,12 @@ impl App {
             ),
             _ => prompt,
         };
-        let cfg = Config::load(&p.path).and_then(|cfg| match &task.agent {
-            Some(a) => cfg.for_agent(a),
-            None => Ok(cfg),
+        let cfg = Config::load(&p.path).and_then(|cfg| {
+            needs_issue(&cfg, &task.source).map_err(|e| anyhow!(e))?;
+            match &task.agent {
+                Some(a) => cfg.for_agent(a),
+                None => Ok(cfg),
+            }
         });
         let autopilot = cfg
             .as_ref()
@@ -1998,10 +2284,10 @@ impl App {
                 };
                 let text = match (&s.limit_route, &next) {
                     (Some(from), Some(to)) => format!(
-                        "Route {from} hit its usage limit. Back in Ready; the next run uses route {}.",
+                        "Route {from} hit its usage limit. Back in the queue; the next run uses route {}.",
                         to.route
                     ),
-                    _ => "Hit the usage limit. Back in Ready; beaver starts it again after the reset."
+                    _ => "Hit the usage limit. Back in the queue; beaver starts it again after the reset."
                         .to_string(),
                 };
                 let _ = board.post(
@@ -2147,17 +2433,21 @@ impl App {
                 &ChatEntry::new(
                     "beaver",
                     "status",
-                    "Back in Ready, first in line, with the comments left during the run.",
+                    "Back in the queue, first in line, with the comments left during the run.",
                 ),
             );
         }
+        // A pull request is where people review, so it opens whatever the
+        // reviewer said; only a merge needs its approval.
+        let opens_pr = reached == Some(Column::Review) && autopilot.land == config::Land::Pr;
+        let lands = approved || opens_pr;
         // A card that read web content never reaches main (or a pull request)
         // without a person reading its diff.
         let web_hold = reads_web
             && reached == Some(Column::Review)
             && !resent
             && autopilot.land != config::Land::Review;
-        if web_hold && approved {
+        if web_hold && lands {
             let _ = board.post(
                 &task.id,
                 &ChatEntry::new("beaver", "status", "read web content: a person merges this"),
@@ -2169,7 +2459,7 @@ impl App {
             && self.hold_without_checks(p, &board, &task.id, &autopilot, approved, no_checks);
         if web_hold || held {
             // Stays in Review for a person.
-        } else if approved
+        } else if lands
             && !resent
             && autopilot.land != config::Land::Review
             && self.hold_for_approval(
@@ -2187,7 +2477,7 @@ impl App {
             // Waits for Approve or Reject.
         } else if approved && !resent && autopilot.land == config::Land::Merge {
             self.land_or_requeue(p, &task.id);
-        } else if approved && !resent && autopilot.land == config::Land::Pr {
+        } else if opens_pr && !resent {
             if let Err(Fail(_, msg)) = self.open_pr(&task.id) {
                 let _ = board.post(
                     &task.id,
@@ -3039,7 +3329,7 @@ impl App {
                                 .to_string(),
                         )?;
                         Ok((
-                            format!("Created \"{BRIEF_CARD_TITLE}\" in Ready to write {path}."),
+                            format!("Created \"{BRIEF_CARD_TITLE}\" in the queue to write {path}."),
                             Some(card(&t)),
                         ))
                     }
@@ -3267,7 +3557,10 @@ impl App {
                     None => None,
                 };
                 let deploy = self.deploy_state(&p, false);
-                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group, "deploy": deploy }))
+                let flow = crate::flow::flow(&Board::open(&p.path).list()?, now);
+                Ok(
+                    json!({ "spend24h": spend, "knobs": knobs, "group": group, "deploy": deploy, "flow": flow }),
+                )
             }
             (Post, ["api", "groups"]) => self.add_group(body),
             (Patch, ["api", "groups", id]) => self.patch_group(id, body),
@@ -3427,6 +3720,8 @@ impl App {
                         "project": t.project,
                         "label": t.label,
                         "done": t.done,
+                        "readOnly": t.read_only,
+                        "required": t.required,
                         "hasKey": crate::tracker::has_api_key(self.reg.home()),
                     }),
                     None => json!({
@@ -3447,21 +3742,35 @@ impl App {
                     .map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!({ "ok": true }))
             }
+            // Open issues a card can be made from, for the New task form.
+            (Get, ["api", "projects", id, "tracker", "issues"]) => {
+                use crate::tracker::Client;
+                let (p, t, client) = self.linear(id)?;
+                let issues = client
+                    .list_issues(&t)
+                    .map_err(|e| conflict(format!("{e:#}")))?;
+                let existing = Board::open(&p.path).list()?;
+                let list: Vec<Value> = issues
+                    .iter()
+                    .filter(|i| crate::tracker::refusal(i, &existing).is_none())
+                    .map(|i| json!({ "key": i.identifier, "title": i.title, "state": i.state }))
+                    .collect();
+                Ok(json!({ "issues": list }))
+            }
+            (Get, ["api", "projects", id, "tracker", "issues", key]) => {
+                let (title, text, source) = self.pull_issue(id, key)?;
+                Ok(json!({ "title": title, "body": text, "source": source }))
+            }
             (Post, ["api", "projects", id, "tracker", "import"]) => {
                 use crate::tracker::Client;
-                let p = self.project(id)?;
-                let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
-                let t = cfg
-                    .tracker
-                    .ok_or_else(|| conflict("no [tracker] in beaver.toml"))?;
-                let client = crate::tracker::Linear::from_home(self.reg.home())
-                    .ok_or_else(|| conflict("no Linear API key stored"))?;
+                let (p, t, client) = self.linear(id)?;
                 let issues = client
                     .list_issues(&t)
                     .map_err(|e| conflict(format!("{e:#}")))?;
                 let total = issues.len();
                 let existing = Board::open(&p.path).list()?;
-                let fresh = crate::tracker::new_issues(issues, &existing);
+                let mut fresh = crate::tracker::new_issues(issues, &existing);
+                fresh.retain(|i| i.someone_else.is_none());
                 let imported = fresh.len();
                 for i in &fresh {
                     let (title, text, source) = crate::tracker::to_task_fields(i);
@@ -3719,6 +4028,8 @@ impl App {
                 Ok(json!({ "stat": stat, "patch": patch }))
             }
             (Post, ["api", "tasks", id, "merge"]) => self.merge_task(id),
+            (Post, ["api", "tasks", id, "pr"]) => self.open_pr(id),
+            (Post, ["api", "tasks", id, "qa"]) => self.send_to_qa(id),
             (Post, ["api", "tasks", id, "changes"]) => self.request_changes(id, body),
             (Get, ["api", "agent-catalog"]) => {
                 Ok(json!({ "agents": *self.catalog.lock().unwrap() }))
@@ -3745,7 +4056,7 @@ impl App {
                     })
                     .collect();
                 Ok(
-                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds }, "autopilot": { "queue": cfg.autopilot.queue, "plan": cfg.autopilot.plan, "land": cfg.autopilot.land }, "maxCostUsd": cfg.max_cost_usd }),
+                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds }, "autopilot": { "queue": cfg.autopilot.queue, "plan": cfg.autopilot.plan, "land": cfg.autopilot.land }, "qa": cfg.qa.enabled, "qaTest": cfg.qa.test_dir.is_some(), "triage": cfg.triage.enabled, "maxCostUsd": cfg.max_cost_usd }),
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
@@ -3754,6 +4065,7 @@ impl App {
             (Post, ["api", "tasks", id, "answer"]) => self.answer_task(id, body),
             (Post, ["api", "tasks", id, "resume"]) => self.resume_task(id),
             (Post, ["api", "tasks", id, "open"]) => self.open_task(id, body, auth),
+            (Post, ["api", "tasks", id, "test"]) => self.test_task(id, auth),
             (Post, ["api", "tasks", id, "handback"]) => self.handback_task(id),
             (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
             (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
@@ -4399,7 +4711,9 @@ impl App {
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
+                    "ready_for_qa": count(Column::ReadyForQa),
                     "done": count(Column::Done), "failed": count(Column::Failed),
+                    "needs_dev": count(Column::NeedsDev),
                 },
             }));
         }
@@ -4862,10 +5176,16 @@ impl App {
             depends_on: Vec<String>,
             #[serde(default)]
             source: Source,
+            /// The key or address of a tracker issue: beaver reads it again
+            /// and takes the source from there.
+            issue: Option<String>,
         }
-        let b: B = parse(body)?;
+        let mut b: B = parse(body)?;
         if b.title.trim().is_empty() {
             return Err(bad("title is required"));
+        }
+        if let Some(issue) = b.issue.as_deref().filter(|i| !i.trim().is_empty()) {
+            b.source = self.pull_issue(&b.project, issue)?.2;
         }
         let column = b.column.unwrap_or(Column::Backlog);
         if !column.is_manual() {
@@ -4875,6 +5195,9 @@ impl App {
             return Err(bad("an epic never runs: it goes to backlog"));
         }
         let p = self.project(&b.project)?;
+        if let (Column::Ready, Ok(cfg)) = (column, Config::load(&p.path)) {
+            needs_issue(&cfg, &b.source).map_err(conflict)?;
+        }
         let _g = self.lock.lock().unwrap();
         let board = Board::open(&p.path);
         let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
@@ -4899,6 +5222,50 @@ impl App {
         board.save(&mut t)?;
         board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
         Ok(json!(t))
+    }
+
+    /// What talking to Linear for a project takes.
+    fn linear(
+        &self,
+        id: &str,
+    ) -> std::result::Result<(Project, config::Tracker, crate::tracker::Linear), Fail> {
+        let p = self.project(id)?;
+        let t = Config::load(&p.path)
+            .map_err(|e| bad(format!("{e:#}")))?
+            .tracker
+            .ok_or_else(|| conflict("no [tracker] in beaver.toml"))?;
+        let client = crate::tracker::Linear::from_home(self.reg.home())
+            .ok_or_else(|| conflict("no Linear API key stored: add it in Config"))?;
+        Ok((p, t, client))
+    }
+
+    /// Reads one issue and turns it into card fields, or says why it cannot
+    /// become a card. Never writes to the tracker.
+    fn pull_issue(
+        &self,
+        project: &str,
+        text: &str,
+    ) -> std::result::Result<(String, String, Source), Fail> {
+        use crate::tracker::Client;
+        let (p, t, client) = self.linear(project)?;
+        let key = crate::tracker::issue_key(text).ok_or_else(|| {
+            bad(format!(
+                "write the issue as {}-123, or paste its link",
+                t.team
+            ))
+        })?;
+        if key.split_once('-').is_none_or(|(team, _)| team != t.team) {
+            return Err(conflict(format!(
+                "{key} is not from the {} team, the one this project uses",
+                t.team
+            )));
+        }
+        let issue = client.issue(&key).map_err(|e| conflict(format!("{e:#}")))?;
+        let existing = Board::open(&p.path).list()?;
+        if let Some(why) = crate::tracker::refusal(&issue, &existing) {
+            return Err(conflict(why));
+        }
+        Ok(crate::tracker::to_task_fields(&issue))
     }
 
     fn patch_task(&self, id: &str, body: &str) -> Reply {
@@ -4954,13 +5321,16 @@ impl App {
                 "an epic never runs; it moves to done with its cards",
             ));
         }
-        let editable = matches!(t.column, Column::Backlog | Column::Ready | Column::Failed);
+        let editable = matches!(
+            t.column,
+            Column::Backlog | Column::Ready | Column::NeedsDev | Column::Failed
+        );
         if t.planning && (b.column.is_some() || b.title.is_some() || b.body.is_some()) {
             return Err(conflict("the planner is still working on this card"));
         }
         if (b.title.is_some() || b.body.is_some() || b.agent.is_some()) && !editable {
             return Err(conflict(
-                "only backlog, ready and failed tasks can be edited",
+                "only backlog, ready, needs a dev and failed tasks can be edited",
             ));
         }
         if let Some(title) = b.title {
@@ -4986,8 +5356,13 @@ impl App {
                     "cards move to running, review and done on their own",
                 ));
             }
+            if let (Column::Ready, Ok(cfg)) = (col, Config::load(&p.path)) {
+                needs_issue(&cfg, &t.source).map_err(conflict)?;
+            }
             match t.column {
-                Column::Backlog | Column::Ready => {}
+                Column::Backlog | Column::Ready | Column::NeedsDev => {}
+                // Its pull request is open: go on from that branch.
+                Column::Failed if t.pr_url.is_some() && col == Column::Ready => {}
                 Column::Failed => clear_branch(&p, &mut t)?,
                 _ => {
                     return Err(conflict(
@@ -5252,17 +5627,22 @@ impl App {
         let landing = gate.lock().unwrap();
 
         // Snapshot under the global lock; the slow work runs without it.
-        let (p, branch, cfg) = {
+        let (p, branch, base, cfg) = {
             let _g = self.lock.lock().unwrap();
             let (p, _, t) = self.find(id)?.ok_or_else(not_found_err)?;
             anyhow::ensure!(
                 t.column == Column::Review,
                 "only tasks in review can be merged"
             );
+            anyhow::ensure!(
+                t.pr_url.is_none(),
+                "this card has a pull request: merge it on GitHub"
+            );
             let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
             let cfg = Config::load(&p.path)?;
-            (p, branch, cfg)
+            (p, branch, t.base.clone(), cfg)
         };
+        require_gates(&p, &cfg, base.as_deref(), &branch)?;
         let landed = land::land(&p.path, &branch, &cfg.checks)?;
         release_card(&p, &cfg, &branch);
         let head = landed.head.clone();
@@ -5363,6 +5743,9 @@ impl App {
         let Some(t) = Config::load(&p.path).ok().and_then(|c| c.tracker) else {
             return;
         };
+        if t.read_only {
+            return;
+        }
         let result = (|| -> Result<()> {
             let client = crate::tracker::Linear::from_home(self.reg.home())
                 .ok_or_else(|| anyhow!("no Linear API key stored"))?;
@@ -5386,22 +5769,46 @@ impl App {
     }
 
     /// Pushes the card's branch and opens a pull request for it, instead of
-    /// merging locally.
+    /// merging locally. A card that already has one gets its new commits
+    /// pushed there.
     fn open_pr(&self, id: &str) -> Reply {
         // Push and `gh` are network calls: run them without the lock.
-        let (p, branch, title, body) = {
+        let (p, branch, card) = {
             let _g = self.lock.lock().unwrap();
             let (p, _board, t) = self.task(id)?;
             if t.column != Column::Review {
                 return Err(conflict("only tasks in review can get a pull request"));
             }
-            if t.pr_url.is_some() {
-                return Err(conflict("this task already has a pull request"));
-            }
             let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
-            (p, branch, t.title.clone(), t.body.clone())
+            (p, branch, t)
         };
-        git::push(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
+        let fail = |e: anyhow::Error| conflict(format!("{e:#}"));
+        let cfg = Config::load(&p.path).map_err(fail)?;
+        require_gates(&p, &cfg, card.base.as_deref(), &branch).map_err(fail)?;
+        git::push(&p.path, &branch).map_err(fail)?;
+        if let Some(url) = &card.pr_url {
+            let _g = self.lock.lock().unwrap();
+            let (_, board, mut t) = self.task(id)?;
+            t.hold = None;
+            // The checks start over on the new commits.
+            t.pr_checks = None;
+            board.save(&mut t)?;
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "beaver",
+                    "status",
+                    format!("Updated the pull request: {url}"),
+                ),
+            )?;
+            return Ok(json!({ "task": t, "url": url }));
+        }
+        let (title, body) = match (&card.base, cfg.commit.conventional) {
+            (Some(base), true) => {
+                crate::commit::pull_request(&p.path, &card, base, &branch).map_err(fail)?
+            }
+            _ => (card.title.clone(), card.body.clone()),
+        };
         let url = gh::create_pr(&p.path, &branch, &title, &body)
             .map_err(|e| conflict(format!("{e:#}")))?;
         let _g = self.lock.lock().unwrap();
@@ -5412,6 +5819,7 @@ impl App {
             ));
         }
         t.hold = None;
+        t.pr_checks = None;
         t.pr_url = Some(url.clone());
         board.save(&mut t)?;
         board.post(
@@ -5756,7 +6164,7 @@ impl App {
         }
         let column = self.task(id)?.2.column;
         match column {
-            Column::Review => {
+            Column::Review | Column::ReadyForQa => {
                 self.request_changes(id, body)?;
             }
             Column::Backlog => {
@@ -5770,7 +6178,12 @@ impl App {
                 let _g = self.lock.lock().unwrap();
                 let (_, board, mut t) = self.task(id)?;
                 board.post(id, &ChatEntry::new("you", "message", &text))?;
-                t.feedback = Some(text.clone());
+                if t.branch.is_some() {
+                    t.feedback = Some(text.clone());
+                } else {
+                    // It failed before any code: there is no work to correct.
+                    t.body = join_notes(Some(std::mem::take(&mut t.body)), &text);
+                }
                 t.column = Column::Ready;
                 t.order = board.front_order(t.priority, &t.id)?;
                 board.save(&mut t)?;
@@ -5788,6 +6201,23 @@ impl App {
                 board.post(
                     id,
                     &ChatEntry::new("beaver", "status", "Added to the task details for the run."),
+                )?;
+            }
+            // What the person adds may answer what the analysis could not:
+            // it goes into the details and the card is analysed again.
+            Column::NeedsDev => {
+                let _g = self.lock.lock().unwrap();
+                let (_, board, mut t) = self.task(id)?;
+                board.post(id, &ChatEntry::new("you", "message", &text))?;
+                resend(&board, &mut t, text.clone());
+                board.save(&mut t)?;
+                board.post(
+                    id,
+                    &ChatEntry::new(
+                        "beaver",
+                        "status",
+                        "Added to the task details. Back in the queue to be analysed again.",
+                    ),
                 )?;
             }
             Column::Running => {
@@ -5837,8 +6267,8 @@ impl App {
         }
         let _g = self.lock.lock().unwrap();
         let (_, board, mut t) = self.task(id)?;
-        if t.column != Column::Review {
-            return Err(conflict("only tasks in review"));
+        if !t.column.with_person() {
+            return Err(conflict("only tasks in review or ready for QA"));
         }
         send_back(
             &board,
@@ -5867,6 +6297,8 @@ impl App {
             .rev()
             .filter_map(|log| runs::detail(&p.path, log).ok().flatten())
             .map(|d| d["events"].as_array().cloned().unwrap_or_default())
+            // The analysis only reads: nothing it was refused is worth allowing.
+            .filter(|a| !a.iter().any(|e| e["role"] == "triage"))
             .find(|a| a.iter().any(|e| e["event"] == "attempt"))
             .unwrap_or_default();
         let attempts: Vec<Value> = events
@@ -6025,14 +6457,14 @@ impl App {
     /// continue; a running card is told it applies to the next run.
     fn resume_if_blocked(&self, id: &str, list: &str, rule: &str) -> Reply {
         let (_, _, t) = self.task(id)?;
-        let blocked = matches!(t.column, Column::Review | Column::Failed)
+        let blocked = (t.column.with_person() || t.column == Column::Failed)
             && self
                 .denials(id)
                 .map(|d| d[list].as_array().is_some_and(|a| !a.is_empty()))
                 .unwrap_or(false);
         let _g = self.lock.lock().unwrap();
         let (_, board, mut t) = self.task(id)?;
-        if blocked && matches!(t.column, Column::Review | Column::Failed) {
+        if blocked && (t.column.with_person() || t.column == Column::Failed) {
             let note = format!("{rule} is now allowed; continue where you stopped.");
             t.feedback = Some(note.clone());
             board.post(id, &ChatEntry::new("beaver", "status", &note))?;
@@ -6154,12 +6586,69 @@ impl App {
         Ok(json!({ "ok": true }))
     }
 
+    /// Opens a terminal on this machine with a Claude Code session that tests
+    /// the card in its test environment. A person drives it: signs in, and
+    /// decides what is posted.
+    fn test_task(&self, id: &str, auth: &Auth) -> Reply {
+        if !crate::takeover::is_local(auth.peer, &auth.headers) {
+            return Err(Fail(
+                403,
+                "only a request from this machine can open it".into(),
+            ));
+        }
+        let (p, board, t) = self.task(id)?;
+        if t.column != Column::ReadyForQa {
+            return Err(conflict("only a card in Ready for QA can be tested"));
+        }
+        let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+        let (Some(dir), Some(prompt)) = (&cfg.qa.test_dir, &cfg.qa.test_prompt) else {
+            return Err(conflict(
+                "this project has no test_dir and test_prompt in [qa] of beaver.toml",
+            ));
+        };
+        let dir = expand_home(dir);
+        if !dir.is_dir() {
+            return Err(conflict(format!(
+                "[qa] test_dir: {} is not a folder on this machine",
+                dir.display()
+            )));
+        }
+        let prompt = test_prompt(prompt, &cfg.qa, &t).map_err(conflict)?;
+        if let Some(url) = qa_address(&cfg.qa, &t) {
+            answers(&url).map_err(|e| {
+                conflict(format!(
+                    "The test environment does not answer yet ({e}). It takes some minutes to \
+                     come up after the card gets here, and may need the VPN: {url}"
+                ))
+            })?;
+        }
+        let file = self.reg.home().join("test").join(format!("{id}.command"));
+        write_script(
+            &file,
+            &crate::takeover::script(&dir, &["claude", "--", &prompt]),
+        )
+        .map_err(|e| conflict(format!("{}: {e}", file.display())))?;
+        let spec =
+            crate::takeover::script_spec(&file, cfg.terminal.as_deref(), std::env::consts::OS);
+        crate::takeover::launch(&spec).map_err(|e| conflict(format!("{e:#}")))?;
+        board.post(
+            id,
+            &ChatEntry::new(
+                "beaver",
+                "status",
+                "Opened a test session in the terminal. If something fails, say it here and send \
+                 the card back.",
+            ),
+        )?;
+        Ok(json!({ "ok": true }))
+    }
+
     /// Takes the person's edits into the card's branch and queues the card
     /// first in its priority, so the next run builds on them.
     fn handback_task(&self, id: &str) -> Reply {
         let _g = self.lock.lock().unwrap();
-        let (_, board, mut t) = self.task(id)?;
-        let stopped = matches!(t.column, Column::Review | Column::Failed)
+        let (p, board, mut t) = self.task(id)?;
+        let stopped = (t.column.with_person() || t.column == Column::Failed)
             || (t.column == Column::Ready && t.paused);
         if !stopped {
             return Err(conflict(
@@ -6171,7 +6660,8 @@ impl App {
             _ => return Err(conflict("this card has no worktree")),
         };
         let committed = if git::has_changes(&path)? {
-            git::commit_all(&path, "beaver: changes by hand")?;
+            let commit = Config::load(&p.path)?.commit;
+            git::commit_all(&path, &crate::commit::by_hand(&commit, t.source.key()))?;
             true
         } else {
             false
@@ -6191,10 +6681,10 @@ impl App {
                 "beaver",
                 "status",
                 if committed {
-                    "Took your changes by hand (committed as \"beaver: changes by hand\"). \
-                     Back in Ready, first in line; the agent continues from them."
+                    "Took your changes by hand and committed them. \
+                     Back in the queue, first in line; the agent continues from them."
                 } else {
-                    "Handed back with no uncommitted changes. Back in Ready, first in line."
+                    "Handed back with no uncommitted changes. Back in the queue, first in line."
                 },
             ),
         )?;
@@ -6204,24 +6694,25 @@ impl App {
     fn discard_task(&self, id: &str) -> Reply {
         let _g = self.lock.lock().unwrap();
         let (p, board, mut t) = self.task(id)?;
-        if !matches!(t.column, Column::Review | Column::Failed) {
+        if !(t.column.with_person() || t.column == Column::Failed) {
             return Err(conflict("only tasks in review or failed can be discarded"));
         }
         if let Some(b) = &t.branch {
             release_card_of(&p, b);
         }
         clear_branch(&p, &mut t)?;
+        t.pr_checks = None;
+        let note = match t.pr_url.take() {
+            Some(url) => format!(
+                "Discarded the branch here. Back in the backlog. The pull request is still open \
+                 on GitHub, close it there: {url}"
+            ),
+            None => "Discarded the branch. Back in the backlog.".to_string(),
+        };
         t.column = Column::Backlog;
         t.order = board.next_order(Column::Backlog)?;
         board.save(&mut t)?;
-        board.post(
-            id,
-            &ChatEntry::new(
-                "beaver",
-                "status",
-                "Discarded the branch. Back in the backlog.",
-            ),
-        )?;
+        board.post(id, &ChatEntry::new("beaver", "status", note))?;
         Ok(json!(t))
     }
 }
@@ -6284,6 +6775,16 @@ fn post_run(board: &Board, id: &str, author: &str, log_path: &Path, log: Option<
             &ChatEntry::new(author, "summary", text).with_meta(json!({ "run": log, "attempt": n })),
         );
     }
+}
+
+/// `[gates]` on the commits of a card's branch, right before it is merged or
+/// gets a pull request. A card with no recorded base cannot be judged.
+fn require_gates(p: &Project, cfg: &Config, base: Option<&str>, branch: &str) -> Result<()> {
+    let Some(g) = &cfg.gates else {
+        return Ok(());
+    };
+    let base = base.ok_or_else(|| anyhow!("no base commit recorded, so the gates cannot run"))?;
+    crate::gates::require_branch(&p.path, g, base, branch)
 }
 
 /// Removes the card's container and compose project when the project uses
@@ -6432,12 +6933,85 @@ fn brief_card_body(path: &str, content: &str) -> String {
 fn col_label(c: Column) -> &'static str {
     match c {
         Column::Backlog => "Backlog",
-        Column::Ready => "Ready",
-        Column::Running => "Running",
+        Column::Ready => "the queue",
+        Column::Running => "In progress",
         Column::Review => "Review",
+        Column::ReadyForQa => "Ready for QA",
+        Column::NeedsDev => "Needs a dev",
         Column::Failed => "Failed",
         Column::Done => "Done",
     }
+}
+
+/// `[tracker] required`: only a card that came from an issue may run.
+fn needs_issue(cfg: &Config, source: &Source) -> std::result::Result<(), String> {
+    match &cfg.tracker {
+        Some(t) if t.required && source.key().is_none() => Err(format!(
+            "this project only runs tasks that exist in Linear: create it there, then make the \
+             card from its {}-123 key",
+            t.team
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The reviewer's last word on the card was a request for changes.
+fn reviewer_objects(t: &Task) -> bool {
+    t.review
+        .as_ref()
+        .is_some_and(|r| r["verdict"] == json!(run::Verdict::Changes))
+}
+
+/// Where the card's test environment answers, from `[qa] url`.
+fn qa_address(qa: &config::QaConfig, t: &Task) -> Option<String> {
+    let name = t.source.key().or(t.branch.as_deref())?.to_lowercase();
+    Some(qa.url.as_ref()?.replace("{issue}", &name))
+}
+
+/// `[qa] test_prompt` with the card's values in place, or what it lacks.
+fn test_prompt(template: &str, qa: &config::QaConfig, t: &Task) -> Result<String, String> {
+    let mut out = template.to_string();
+    for (name, value, missing) in [
+        ("{issue}", t.source.key().map(String::from), "Linear task"),
+        ("{url}", qa_address(qa, t), "test environment address"),
+        ("{pr}", t.pr_url.clone(), "pull request"),
+        ("{branch}", t.branch.clone(), "branch"),
+    ] {
+        if out.contains(name) {
+            let value = value.ok_or_else(|| format!("this card has no {missing}"))?;
+            out = out.replace(name, &value);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether anything answers at `url`; a server error does not count. The
+/// error says why not.
+fn answers(url: &str) -> Result<(), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    match agent.get(url).call() {
+        Ok(r) if r.status().is_server_error() => Err(format!("status {}", r.status().as_u16())),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Writes a script only its owner can read and run.
+fn write_script(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// A project's memory entries as the API shows them.
@@ -6855,7 +7429,7 @@ fn note_limit_in_chat(p: &Project, until: u64) {
         &ChatEntry::new(
             "beaver",
             "status",
-            "Claude usage limit reached. The cards wait in Ready and start again after the reset.",
+            "Claude usage limit reached. The cards wait in the queue and start again after the reset.",
         )
         .with_meta(json!({ "resumeAt": until })),
     );
@@ -7217,7 +7791,7 @@ impl App {
 
     /// An idle card nothing is running for.
     fn is_idle(&self, t: &Task) -> bool {
-        matches!(t.column, Column::Review | Column::Failed)
+        (t.column.with_person() || t.column == Column::Failed)
             && !self.running.lock().unwrap().contains(&t.id)
     }
 
@@ -8747,8 +9321,335 @@ mod tests {
         let saved = board.get(&t.id).unwrap().unwrap();
         assert_eq!(saved.column, Column::Done);
         assert!(saved.branch.is_none());
+        assert!(saved.stage_ms.contains_key("pull_request"));
+        assert_eq!(crate::flow::flow(&[saved], 0).delivered, 1);
         let chat = board.chat(&t.id).unwrap();
         assert!(chat.last().unwrap().text.contains("pull/1"));
+    }
+
+    #[test]
+    fn a_card_goes_to_qa_once_its_checks_passed_twice_and_the_reviewer_agrees() {
+        let repo = crate::git::tests::temp_repo();
+        std::fs::write(
+            repo.path().join("beaver.toml"),
+            "[review]\nenabled = true\n[autopilot]\nland = \"pr\"\n\
+             [qa]\nenabled = true\nurl = \"https://app-{issue}.example.com\"\n",
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let app = App::new(home.path().to_path_buf());
+        let p = app.reg.add(repo.path(), Some("p")).unwrap();
+        let board = Board::open(&p.path);
+        let url = "https://github.com/acme/widgets/pull/1";
+        let checks = |state, failing: &[&str]| PrChecks {
+            head: "abc".into(),
+            state,
+            finished: 2,
+            total: 2,
+            failing: failing.iter().map(|f| f.to_string()).collect(),
+        };
+        let card = |verdict: &str| {
+            let mut t = Task::new(&p.id, "ship it", "", Column::Review, 1.0);
+            t.pr_url = Some(url.into());
+            t.review = Some(json!({ "verdict": verdict, "comments": [], "round": 1 }));
+            board.save(&mut t).unwrap();
+            t.id
+        };
+        let column = |id: &str| board.get(id).unwrap().unwrap().column;
+        let chat = |id: &str| {
+            let all = board.chat(id).unwrap();
+            all.iter()
+                .map(|e| e.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let id = card("approve");
+        app.track_checks(&p, &id, url, checks(CheckState::Failed, &["unit"]));
+        app.track_checks(&p, &id, url, checks(CheckState::Failed, &["unit"]));
+        assert_eq!(chat(&id).matches("not ready for QA: unit").count(), 1);
+        app.track_checks(&p, &id, url, checks(CheckState::Pending, &[]));
+        app.track_checks(&p, &id, url, checks(CheckState::Passed, &[]));
+        assert_eq!(column(&id), Column::Review, "one look is not enough");
+        app.track_checks(&p, &id, url, checks(CheckState::Passed, &[]));
+        assert_eq!(column(&id), Column::ReadyForQa);
+
+        // Open comments of the reviewer hold it until a person says so.
+        let id = card("changes");
+        assert_eq!(fail(app.send_to_qa(&id)).0, 409);
+        for _ in 0..3 {
+            app.track_checks(&p, &id, url, checks(CheckState::Passed, &[]));
+        }
+        assert_eq!(column(&id), Column::Review);
+        assert_eq!(chat(&id).matches("reviewer still has comments").count(), 1);
+        app.send_to_qa(&id).unwrap();
+        assert_eq!(column(&id), Column::ReadyForQa);
+
+        // From QA, a request for changes goes back to the agent.
+        app.request_changes(&id, &json!({ "text": "wrong word" }).to_string())
+            .unwrap();
+        assert_eq!(column(&id), Column::Ready);
+
+        let mut t = board.get(&id).unwrap().unwrap();
+        t.branch = Some("CWS-12".into());
+        let qa = Config::load(&p.path).unwrap().qa;
+        assert_eq!(
+            qa_address(&qa, &t).as_deref(),
+            Some("https://app-cws-12.example.com")
+        );
+    }
+
+    /// An app whose agent always answers `text` and notes each call in the
+    /// returned file, with one card in In progress.
+    #[cfg(unix)]
+    fn triage_app(text: &str) -> (Vec<tempfile::TempDir>, Arc<App>, Project, Task, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, home, bin) = (
+            crate::git::tests::temp_repo(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let result = json!({
+            "type": "result", "is_error": false, "result": text,
+            "session_id": "s", "num_turns": 1, "total_cost_usd": 0.02,
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        let (agent, calls) = (bin.path().join("agent"), bin.path().join("calls"));
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\necho call >> '{}'\ncat <<'EOF'\n{result}\nEOF\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            repo.path().join("beaver.toml"),
+            format!(
+                "checks = []\nfixes = []\nmax_attempts = 1\n[agent]\ncommand = {:?}\n\
+                 [triage]\nenabled = true\n[gates]\nallow = [\"web/**\"]\n",
+                agent
+            ),
+        )
+        .unwrap();
+        let app = App::new(home.path().to_path_buf());
+        let p = app.reg.add(repo.path(), Some("p")).unwrap();
+        let mut t = Task::new(&p.id, "fix a label", "in the menu", Column::Running, 1.0);
+        Board::open(&p.path).save(&mut t).unwrap();
+        (vec![repo, home, bin], app, p, t, calls)
+    }
+
+    #[cfg(unix)]
+    fn calls(file: &Path) -> usize {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_card_that_does_not_fit_stops_before_any_code() {
+        let (_dirs, app, p, t, agent) = triage_app(
+            "TRIAGE: {\"complexity\":\"high\",\"files\":[\"api/pay.rs\"],\"lines\":9,\
+             \"concerns\":[\"It changes who may approve.\"],\"summary\":\"Approval rule.\"}",
+        );
+        let board = Board::open(&p.path);
+        let card = || board.get(&t.id).unwrap().unwrap();
+        app.run_task(&p, &t);
+        let c = card();
+        assert_eq!(c.column, Column::NeedsDev);
+        assert_eq!((c.branch.clone(), c.error.clone()), (None, None));
+        assert_eq!((calls(&agent), c.runs.len(), c.attempts), (1, 1, 0));
+        assert!(c.cost_usd > 0.0);
+        let tr = c.triage.clone().unwrap();
+        assert!(!tr.fits);
+        assert_eq!(tr.reasons.len(), 3, "{:?}", tr.reasons);
+        let said = board.chat(&t.id).unwrap().pop().unwrap().text;
+        assert!(said.contains("needs a developer") && said.contains("who may approve"));
+
+        // A person's message goes into the details and queues it again.
+        app.chat_message(&t.id, "{\"text\":\"only the label\"}")
+            .unwrap();
+        assert_eq!(card().column, Column::Ready);
+        assert!(card().body.ends_with("only the label"));
+        app.run_task(&p, &card());
+        assert_eq!((card().column, calls(&agent)), (Column::NeedsDev, 2));
+
+        // So does moving it, and it is analysed every time.
+        app.patch_task(&t.id, "{\"column\":\"ready\"}").unwrap();
+        assert_eq!(card().column, Column::Ready);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_analysis_reads_the_newest_main_and_leaves_nothing_behind() {
+        let (_dirs, app, p, t, agent) = triage_app(
+            "TRIAGE: {\"complexity\":\"high\",\"files\":[\"web/menu.tsx\"],\"lines\":2}",
+        );
+        // The remote is one commit ahead of the project's folder.
+        let git = |dir: &Path, args: &[&str]| crate::git::git(dir, args).unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let remote = away.path().join("remote");
+        let from = p.path.to_str().unwrap();
+        git(away.path(), &["clone", "-q", from, "remote"]);
+        std::fs::write(remote.join("newer.txt"), "x").unwrap();
+        crate::git::commit_all(&remote, "newer").unwrap();
+        let branch = git(&remote, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        git(
+            &p.path,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        let toml = p.path.join("beaver.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{text}[branch]\nfrom = \"origin/{}\"\n", branch.trim()),
+        )
+        .unwrap();
+        // The agent notes whether it sees the new file, and where it runs.
+        let script = agent.with_file_name("agent");
+        let body = std::fs::read_to_string(&script).unwrap();
+        let seen = agent.with_file_name("seen");
+        std::fs::write(
+            &script,
+            body.replacen(
+                "#!/bin/sh\n",
+                &format!("#!/bin/sh\n(pwd; ls newer.txt) > '{}'\n", seen.display()),
+                1,
+            ),
+        )
+        .unwrap();
+
+        app.run_task(&p, &t);
+        let c = Board::open(&p.path).get(&t.id).unwrap().unwrap();
+        assert_eq!(c.column, Column::NeedsDev, "{:?}", c.error);
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        assert!(seen.contains("newer.txt"), "{seen}");
+        let dir = PathBuf::from(seen.lines().next().unwrap());
+        assert!(!dir.exists(), "{} is still there", dir.display());
+        assert_eq!(
+            git(&p.path, &["worktree", "list"]).trim().lines().count(),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_card_that_fits_goes_on_and_is_analysed_once_per_text() {
+        let (_dirs, app, p, t, agent) =
+            triage_app("TRIAGE: {\"complexity\":\"low\",\"files\":[\"web/menu.tsx\"],\"lines\":2}");
+        let board = Board::open(&p.path);
+        app.run_task(&p, &t);
+        let mut c = board.get(&t.id).unwrap().unwrap();
+        assert!(c.triage.as_ref().unwrap().fits);
+        assert!(c.branch.is_some(), "the run started");
+        let first = calls(&agent);
+        assert!(first >= 2, "the analysis, then the run: {first}");
+        assert_eq!(c.runs.len(), 2);
+
+        clear_branch(&p, &mut c).unwrap();
+        c.column = Column::Running;
+        board.save(&mut c).unwrap();
+        app.run_task(&p, &c);
+        let again = calls(&agent) - first;
+        assert_eq!(again, first - 1, "the same text is not analysed twice");
+
+        let mut c = board.get(&t.id).unwrap().unwrap();
+        clear_branch(&p, &mut c).unwrap();
+        c.body = "and the page too".into();
+        c.column = Column::Running;
+        board.save(&mut c).unwrap();
+        let before = calls(&agent);
+        app.run_task(&p, &c);
+        assert_eq!(calls(&agent) - before, first, "an edited card is");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_analysis_fails_the_card_instead_of_letting_it_through() {
+        let (_dirs, app, p, t, agent) = triage_app("Looks easy, go ahead.");
+        app.run_task(&p, &t);
+        let c = Board::open(&p.path).get(&t.id).unwrap().unwrap();
+        assert_eq!(
+            (c.column, c.branch, calls(&agent)),
+            (Column::Failed, None, 1)
+        );
+        assert!(c.error.unwrap().contains("TRIAGE:"));
+    }
+
+    #[test]
+    fn a_ready_for_qa_card_says_why_it_cannot_be_tested() {
+        let repo = crate::git::tests::temp_repo();
+        let work = tempfile::tempdir().unwrap();
+        // A port nobody listens on: taken, then let go.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let toml = |test: &str| {
+            std::fs::write(
+                repo.path().join("beaver.toml"),
+                format!(
+                    "[review]\nenabled = true\n[autopilot]\nland = \"pr\"\n[qa]\nenabled = true\n\
+                     url = \"http://127.0.0.1:{port}/{{issue}}\"\n{test}"
+                ),
+            )
+            .unwrap();
+        };
+        toml("");
+        let home = tempfile::tempdir().unwrap();
+        let app = App::new(home.path().to_path_buf());
+        let p = app.reg.add(repo.path(), Some("p")).unwrap();
+        let board = Board::open(&p.path);
+        let mut t = Task::new(&p.id, "ship it", "", Column::Review, 1.0);
+        board.save(&mut t).unwrap();
+        let id = t.id.clone();
+        let why = || fail(app.test_task(&id, &Auth::default()));
+
+        assert!(why().1.contains("only a card in Ready for QA"));
+        t.column = Column::ReadyForQa;
+        board.save(&mut t).unwrap();
+        let text = why().1;
+        assert!(text.contains("no test_dir and test_prompt"), "{text}");
+        toml("test_dir = \"/no/such/folder\"\ntest_prompt = \"test {issue}\"\n");
+        assert!(why().1.contains("is not a folder"));
+        toml(&format!(
+            "test_dir = {:?}\ntest_prompt = \"test {{issue}} at {{url}}\"\n",
+            work.path()
+        ));
+        assert!(why().1.contains("this card has no Linear task"));
+
+        t.source = crate::board::Source {
+            kind: "linear".into(),
+            identifier: Some("CWS-12".into()),
+            ..Default::default()
+        };
+        t.branch = Some("CWS-12".into());
+        board.save(&mut t).unwrap();
+        let Fail(code, text) = why();
+        assert_eq!(code, 409);
+        assert!(text.contains("does not answer yet"), "{text}");
+        assert!(text.contains(&format!("http://127.0.0.1:{port}/cws-12")));
+        assert!(!home.path().join("test").exists(), "nothing was opened");
+
+        let qa = Config::load(&p.path).unwrap().qa;
+        assert_eq!(
+            test_prompt("test {issue} on {branch} at {url}", &qa, &t).unwrap(),
+            format!("test CWS-12 on CWS-12 at http://127.0.0.1:{port}/cws-12")
+        );
+        assert_eq!(
+            test_prompt("see {pr}", &qa, &t).unwrap_err(),
+            "this card has no pull request"
+        );
+
+        let far = Auth {
+            peer: Some("10.0.0.5".parse().unwrap()),
+            ..Auth::default()
+        };
+        assert_eq!(fail(app.test_task(&t.id, &far)).0, 403);
     }
 
     #[test]

@@ -6,3 +6,6 @@
 .found li code { font-size: var(--text-xs); }
 .found-kind { font-weight: var(--weight-semibold); color: var(--text); }
 .found-toml { max-height: 260px; overflow: auto; }
+
+/* New task: the Linear key and its button on one line. */
+.issue-pull { display: flex; gap: var(--sp-8); }

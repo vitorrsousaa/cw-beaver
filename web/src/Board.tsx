@@ -5,20 +5,23 @@ import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
 import { Team } from "./Team";
-import { cardHref, cardRef, epicOf, findCard, landNote, matches, PRIORITIES, progress, QUEUED, queueCmp, waitingText } from "./cards";
+import { TestButton } from "./TestButton";
+import { cardHref, cardRef, checksText, epicOf, findCard, landNote, matches, PRIORITIES, progress, QUEUED, queueCmp, waitingText } from "./cards";
 import { Button, ChoicePill, Dot, EmptyState, Hint, Input, Picker, Pill, Priority as PriorityTag, Progress, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
   { id: "backlog", label: "Backlog", hint: "Drafts. Nothing runs from here." },
-  { id: "ready", label: "Ready", hint: "The queue. Agents take these from the top." },
-  { id: "running", label: "Running", hint: "An agent is working on it." },
-  { id: "review", label: "Review", hint: "Checks passed. Merge or discard." },
+  { id: "running", label: "In progress", hint: "Agents work here. Queued cards wait below and start on their own." },
+  { id: "review", label: "Review", hint: "The agent is done. Review the change." },
+  { id: "ready_for_qa", label: "Ready for QA", hint: "Every check of the pull request passed. Test it." },
+  { id: "needs_dev", label: "Needs a dev", hint: "Too big or too sensitive for here. No code was written." },
   { id: "failed", label: "Failed", hint: "Out of attempts or the agent errored." },
   { id: "done", label: "Done", hint: "Merged." },
 ];
 
-const DRAGGABLE: Column[] = ["backlog", "ready", "failed"];
-const DROPPABLE: Column[] = ["backlog", "ready"];
+const DRAGGABLE: Column[] = ["backlog", "ready", "needs_dev", "failed"];
+/** A card dropped on In progress joins the queue; the worker starts it. */
+const DROPPABLE: Column[] = ["backlog", "running"];
 
 type View = "board" | "team";
 type Sort = "board" | "priority" | "created" | "updated";
@@ -144,7 +147,10 @@ export function Board({
           : QUEUED.includes(c)
             ? queueCmp
             : (a: Task, b: Task) => a.order - b.order;
-  const byCol = (c: Column) => visible.filter((t) => t.column === c).sort(cmp(c));
+  const inColumn = (c: Column) => visible.filter((t) => t.column === c).sort(cmp(c));
+  const byCol = (c: Column) => (c === "running" ? [...inColumn("running"), ...inColumn("ready")] : inColumn(c));
+  // The column of the analysis is there only where cards are analysed.
+  const columns = COLUMNS.filter((c) => c.id !== "needs_dev" || agents?.triage || data.some((t) => t.column === "needs_dev"));
   // Dragging sets the queue's order, so it works only while the board shows that order.
   const canReorder = sort === "board" && groupBy === "off";
 
@@ -153,8 +159,10 @@ export function Board({
     setDragging(null);
     setOver(null);
     if (!t || !DROPPABLE.includes(col)) return;
-    const list = byCol(col).filter((x) => x.id !== t.id);
-    const i = before ? list.findIndex((x) => x.id === before) : list.length;
+    const to: Column = col === "running" ? "ready" : col;
+    const list = inColumn(to).filter((x) => x.id !== t.id);
+    // Dropped above a running card, which is not in the queue: first in line.
+    const i = before ? Math.max(0, list.findIndex((x) => x.id === before)) : list.length;
     const prev = list[i - 1];
     const next = list[i];
     // The queue sorts by priority first: a card dropped among other
@@ -164,7 +172,7 @@ export function Board({
     const n = next?.priority === priority ? next.order : undefined;
     const order =
       p === undefined && n === undefined
-        ? t.column === col
+        ? t.column === to
           ? t.order
           : Math.max(0, ...list.map((x) => x.order)) + 1
         : p === undefined
@@ -172,9 +180,9 @@ export function Board({
           : n === undefined
             ? p + 1
             : (p + n) / 2;
-    if (t.column === col && t.order === order && t.priority === priority) return;
+    if (t.column === to && t.order === order && t.priority === priority) return;
     try {
-      await api("PATCH", `/api/tasks/${t.id}`, { column: col, order, priority });
+      await api("PATCH", `/api/tasks/${t.id}`, { column: to, order, priority });
       if (priority !== t.priority) say(`${cardRef(t, prefixes[t.project])} is now P${priority}, like the cards around it.`);
     } catch (e) {
       say(String((e as Error).message));
@@ -185,7 +193,7 @@ export function Board({
   const open = findCard(data, openTask, project);
   // On a phone the board shows one column at a time; start on the one that needs you.
   const shownCol: Column =
-    phoneCol ?? (["review", "running", "failed", "ready", "backlog"] as Column[]).find((c) => byCol(c).length > 0) ?? "backlog";
+    phoneCol ?? (["review", "ready_for_qa", "running", "needs_dev", "failed", "backlog"] as Column[]).find((c) => byCol(c).length > 0) ?? "backlog";
 
   const renderCard = (t: Task, c: Column, cards: Task[]) => {
     const canDrop = dragging && DROPPABLE.includes(c);
@@ -221,6 +229,7 @@ export function Board({
             if (over?.col !== c || over.before !== before) setOver({ col: c, before });
           }}
           onOpen={() => go(cardHref(t))}
+          onSay={say}
         />
       </div>
     );
@@ -349,7 +358,7 @@ export function Board({
             label="Columns"
             value={shownCol}
             onChange={setPhoneCol}
-            items={COLUMNS.map((c) => ({
+            items={columns.map((c) => ({
               id: c.id,
               label: (
                 <>
@@ -361,7 +370,7 @@ export function Board({
             }))}
           />
           <div className="board">
-            {COLUMNS.map((c) => {
+            {columns.map((c) => {
               const cards = byCol(c.id);
               const canDrop = dragging && DROPPABLE.includes(c.id);
               return (
@@ -478,6 +487,7 @@ function Card({
   onDragEnd,
   onDragOver,
   onOpen,
+  onSay,
 }: {
   t: Task;
   prefix: string;
@@ -485,7 +495,7 @@ function Card({
   epic: Task | null;
   epicProgress: { done: number; total: number } | null;
   waitingOn: { ref: string; title: string; failed: boolean }[];
-  /** Ready and held back by finish mode: nothing new starts until it lifts. */
+  /** Queued and held back by finish mode: nothing new starts until it lifts. */
   held: boolean;
   draggable: boolean;
   dragging: boolean;
@@ -493,11 +503,12 @@ function Card({
   onDragEnd: () => void;
   onDragOver: (e: React.DragEvent<HTMLElement>) => void;
   onOpen: () => void;
+  onSay: (message: string) => void;
 }) {
   const running = t.column === "running";
   return (
     <article
-      className={`task ${t.kind === "epic" ? "epic" : ""} ${dragging ? "dragging" : ""} ${draggable ? "grab" : ""}`}
+      className={`task ${t.kind === "epic" ? "epic" : ""} ${dragging ? "dragging" : ""} ${draggable ? "grab" : ""} ${t.column === "ready" ? "queued" : ""}`}
       draggable={draggable}
       onDragStart={(e) => {
         e.dataTransfer.effectAllowed = "move";
@@ -546,12 +557,12 @@ function Card({
           (t.source.url ? (
             <a href={t.source.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
               <Tag tone="neutral" sans>
-                {t.source.kind}
+                {t.source.identifier ?? t.source.kind}
               </Tag>
             </a>
           ) : (
             <Tag tone="neutral" sans>
-              {t.source.kind}
+              {t.source.identifier ?? t.source.kind}
             </Tag>
           ))}
       </div>
@@ -572,8 +583,10 @@ function Card({
       )}
       {waitingOn.length === 0 && held && <div className="status-line waiting">Waiting: finish mode</div>}
       {waitingText(t, prefix) && <div className="status-line waiting">{waitingText(t, prefix)}</div>}
-      {t.column === "ready" && t.queuePosition !== null && t.queuePosition > 2 && (
-        <div className="status-line">{ordinal(t.queuePosition)} in queue</div>
+      {t.column === "ready" && waitingOn.length === 0 && !held && !t.waitingOn && (
+        <div className="status-line">
+          {t.paused ? "Paused" : (t.queuePosition ?? 1) > 1 ? `${ordinal(t.queuePosition!)} in the queue` : "Next in the queue"}
+        </div>
       )}
       {t.feedback && t.column === "ready" && <div className="status-line feedback">change request: {t.feedback}</div>}
       {t.pending && t.column === "running" && <div className="status-line feedback">after this run: {t.pending}</div>}
@@ -591,20 +604,29 @@ function Card({
           {landNote(t)?.retry ?? landNote(t)?.label}
         </Pill>
       )}
+      {t.column === "review" && t.prChecks && (
+        <div className={`status-line ${t.prChecks.state === "passed" ? "approved" : t.prChecks.state === "failed" ? "changes" : ""}`}>
+          {checksText(t.prChecks)}
+        </div>
+      )}
       {t.questions && t.questions.length > 0 && (
         <Pill tone="warn" outline compact className="waiting-badge">
           Waiting for you
         </Pill>
       )}
       {running && <LiveLine t={t} />}
+      {t.column === "ready_for_qa" && (
+        <TestButton t={t} onOpened={() => onSay("The test session opened in the terminal.")} onError={onSay} />
+      )}
       {t.column === "review" && t.hold?.state === "waiting" && <p className="small">Waiting for approval</p>}
+      {t.column === "needs_dev" && t.triage && <p className="card-why">{t.triage.reasons[0]}</p>}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}
       {(t.attempts > 0 || t.branch || t.prUrl) && (
         <footer>
           {t.attempts > 0 && <span>{t.attempts} att</span>}
           {t.tokens > 0 && <span>{tokens(t.tokens)}</span>}
           {t.costUsd > 0 && <span>{usd(t.costUsd)}</span>}
-          {t.column === "review" && t.prUrl && (
+          {t.column !== "done" && t.prUrl && (
             <a href={t.prUrl} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
               Pull request
             </a>
@@ -626,7 +648,7 @@ export function LiveLine({ t }: { t: Task }) {
   const line = data?.summary.lastLine ?? "starting…";
   const attempt = data?.summary.attempts;
   const last = [...(data?.events ?? [])].reverse().find((e) => e.event === "feed");
-  const who = last?.round ? `reviewer · round ${last.round}` : data ? `attempt ${(attempt ?? 0) + 1}` : null;
+  const who = log?.includes("-triage-") ? "reading the code" : last?.round ? `reviewer · round ${last.round}` : data ? `attempt ${(attempt ?? 0) + 1}` : null;
   return (
     <div className="live-line">
       <Pulse />
@@ -700,7 +722,7 @@ function WorkerStatus({ project, shown, names }: { project: string; shown: strin
         ap.plan && "plans the backlog",
         ap.queue && "queues planned cards",
         ap.land === "merge" && "merges approved ones",
-        ap.land === "pr" && "opens pull requests for approved ones",
+        ap.land === "pr" && "opens a pull request for each card in Review",
       ].filter(Boolean)
     : [];
   return (

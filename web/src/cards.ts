@@ -13,8 +13,11 @@ export const PRIORITIES: { value: Priority; label: string; name: string; hint: s
 export const cardRef = (t: Pick<Task, "number">, prefix?: string) =>
   t.number ? (prefix ? `${prefix}-${t.number}` : `#${t.number}`) : "";
 
-/** The worker's order in Ready, and autopilot's in Backlog: priority, then the board's order, then age. */
+/** The worker's order in the queue, and autopilot's in Backlog: priority, then the board's order, then age. */
 export const queueCmp = (a: Task, b: Task) => a.priority - b.priority || a.order - b.order || a.createdAt - b.createdAt;
+
+/** The board column a card shows in. A queued card (`ready`) has none of its own: it waits in In progress. */
+export const boardColumn = (c: Column): Column => (c === "ready" ? "running" : c);
 
 /** Columns whose order is a queue the worker reads. */
 export const QUEUED: Column[] = ["backlog", "ready"];
@@ -82,7 +85,14 @@ export function touchesOverlap(a: string[], b: string[]): boolean {
   return a.length > 0 && b.length > 0 && a.some((x) => b.some((y) => pathOverlap(x, y)));
 }
 
-/** `Waiting for #4: shares a.rs, b.rs` for a Ready card held by a Running one; null otherwise. */
+/** Where the checks of a card's pull request stand, in one line. */
+export function checksText(c: NonNullable<Task["prChecks"]>) {
+  if (c.state === "failed") return `not ready for QA: ${c.failing.join(", ")}`;
+  if (c.state === "passed") return "every check passed";
+  return c.total === 0 ? "waiting for the checks to start" : `checks: ${c.finished} of ${c.total} done`;
+}
+
+/** `Waiting for #4: shares a.rs, b.rs` for a queued card held by a running one; null otherwise. */
 export function waitingText(t: Pick<Task, "waitingOn">, prefix?: string): string | null {
   const w = t.waitingOn;
   if (!w) return null;

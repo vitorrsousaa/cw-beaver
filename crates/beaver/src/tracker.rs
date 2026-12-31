@@ -12,14 +12,14 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::board::{Source, Task};
+use crate::board::{Column, Source, Task};
 use crate::config::Tracker;
 
 const KEY_ENV: &str = "BEAVER_LINEAR_API_KEY";
 const KEY_FILE: &str = "linear_api_key";
 
 /// An issue as the tracker reports it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Issue {
     /// The tracker's own id, kept as the card's `externalId`.
     pub id: String,
@@ -28,12 +28,50 @@ pub struct Issue {
     pub title: String,
     pub description: String,
     pub url: String,
+    /// The state's name, such as `Ready to Start`.
+    pub state: String,
+    /// Done, canceled or a duplicate: nothing left to do.
+    pub closed: bool,
+    /// Who it is assigned to, when that is not the owner of the API key.
+    pub someone_else: Option<String>,
+}
+
+/// The issue key in what a person typed or pasted: `cws-12`, or the address
+/// of the issue.
+pub fn issue_key(text: &str) -> Option<String> {
+    text.trim()
+        .split('/')
+        .map(|part| part.split(['?', '#']).next().unwrap_or(part).to_uppercase())
+        .find(|part| crate::board::is_issue_key(part))
+}
+
+/// Why a card cannot be made from this issue, if it cannot.
+pub fn refusal(issue: &Issue, existing: &[Task]) -> Option<String> {
+    let key = &issue.identifier;
+    if issue.closed {
+        return Some(format!(
+            "{key} is already closed in Linear ({})",
+            issue.state
+        ));
+    }
+    if let Some(who) = &issue.someone_else {
+        return Some(format!(
+            "{key} is assigned to {who} in Linear. Assign it to yourself there first"
+        ));
+    }
+    existing
+        .iter()
+        .filter(|t| t.source.kind == "linear" && t.column != Column::Done)
+        .find(|t| t.source.external_id.as_ref() == Some(&issue.id))
+        .map(|t| format!("{key} is already on the board, as card #{}", t.number))
 }
 
 /// What the server needs from a tracker; a trait so tests can fake it.
 pub trait Client: Send + Sync {
     /// Open issues for the configured team (and project and label, if set).
     fn list_issues(&self, cfg: &Tracker) -> Result<Vec<Issue>>;
+    /// One issue by its key, such as `CWS-12`.
+    fn issue(&self, key: &str) -> Result<Issue>;
     /// Comment on an issue.
     fn comment(&self, issue_id: &str, body: &str) -> Result<()>;
     /// Move an issue to the done state (`cfg.done_state`, else the team's
@@ -94,6 +132,7 @@ pub fn to_task_fields(issue: &Issue) -> (String, String, Source) {
         Source {
             kind: "linear".into(),
             external_id: Some(issue.id.clone()),
+            identifier: Some(issue.identifier.clone()),
             url: Some(issue.url.clone()),
         },
     )
@@ -132,18 +171,28 @@ pub fn parse_issues(reply: &Value) -> Result<Vec<Issue>> {
     let nodes = reply["data"]["issues"]["nodes"]
         .as_array()
         .ok_or_else(|| anyhow!("Linear answered without data.issues.nodes"))?;
-    let s = |n: &Value, k: &str| n[k].as_str().unwrap_or("").to_string();
-    Ok(nodes
-        .iter()
-        .filter(|n| n["id"].as_str().is_some())
-        .map(|n| Issue {
-            id: s(n, "id"),
-            identifier: s(n, "identifier"),
-            title: s(n, "title"),
-            description: s(n, "description"),
-            url: s(n, "url"),
-        })
-        .collect())
+    Ok(nodes.iter().filter_map(parse_issue).collect())
+}
+
+fn parse_issue(n: &Value) -> Option<Issue> {
+    let s = |k: &str| n[k].as_str().unwrap_or("").to_string();
+    let assignee = &n["assignee"];
+    Some(Issue {
+        id: n["id"].as_str()?.to_string(),
+        identifier: s("identifier"),
+        title: s("title"),
+        description: s("description"),
+        url: s("url"),
+        state: n["state"]["name"].as_str().unwrap_or("").to_string(),
+        closed: matches!(
+            n["state"]["type"].as_str(),
+            Some("completed" | "canceled" | "duplicate")
+        ),
+        someone_else: assignee["name"]
+            .as_str()
+            .filter(|_| assignee["isMe"].as_bool() != Some(true))
+            .map(str::to_string),
+    })
 }
 
 fn check_errors(reply: &Value) -> Result<()> {
@@ -191,7 +240,10 @@ impl Linear {
 }
 
 const ISSUES_QUERY: &str = "query($filter: IssueFilter) { issues(filter: $filter, first: 100) \
-{ nodes { id identifier title description url } } }";
+{ nodes { id identifier title description url state { name type } assignee { name isMe } } } }";
+
+const ISSUE_QUERY: &str = "query($id: String!) { issue(id: $id) \
+{ id identifier title description url state { name type } assignee { name isMe } } }";
 
 const STATES_QUERY: &str = "query($filter: WorkflowStateFilter) { workflowStates(filter: $filter) \
 { nodes { id name type } } }";
@@ -202,6 +254,9 @@ impl Client for Linear {
             "team": { "key": { "eq": cfg.team } },
             "state": { "type": { "nin": ["completed", "canceled"] } },
         });
+        if !cfg.states.is_empty() {
+            filter["state"]["name"] = json!({ "in": cfg.states });
+        }
         if let Some(p) = &cfg.project {
             filter["project"] = json!({ "name": { "eq": p } });
         }
@@ -209,6 +264,11 @@ impl Client for Linear {
             filter["labels"] = json!({ "some": { "name": { "eq": l } } });
         }
         parse_issues(&self.graphql(ISSUES_QUERY, json!({ "filter": filter }))?)
+    }
+
+    fn issue(&self, key: &str) -> Result<Issue> {
+        let reply = self.graphql(ISSUE_QUERY, json!({ "id": key }))?;
+        parse_issue(&reply["data"]["issue"]).ok_or_else(|| anyhow!("Linear has no issue {key}"))
     }
 
     fn comment(&self, issue_id: &str, body: &str) -> Result<()> {
@@ -244,7 +304,6 @@ impl Client for Linear {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::Column;
     use crate::config::Config;
     use std::sync::Mutex;
 
@@ -258,6 +317,7 @@ mod tests {
             title: format!("Issue {id}"),
             description: "Do the thing".into(),
             url: format!("https://linear.app/x/issue/ENG-{id}"),
+            ..Default::default()
         }
     }
 
@@ -295,6 +355,66 @@ mod tests {
         let mut bare = issue("2");
         bare.description.clear();
         assert!(to_task_fields(&bare).1.starts_with("Linear: ENG-2"));
+    }
+
+    #[test]
+    fn finds_the_key_in_what_people_type_or_paste() {
+        for text in [
+            "CWS-12",
+            " cws-12 ",
+            "https://linear.app/acme/issue/CWS-12/rename-the-column-2",
+            "https://linear.app/acme/issue/CWS-12?a=b",
+        ] {
+            assert_eq!(issue_key(text).as_deref(), Some("CWS-12"), "{text}");
+        }
+        for text in ["", "12", "CWS-", "CWS-12; rm -rf /", "../CWS-1x"] {
+            assert_eq!(issue_key(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn refuses_closed_taken_and_repeated_issues() {
+        assert_eq!(refusal(&issue("1"), &[]), None);
+        let closed = Issue {
+            closed: true,
+            state: "Done".into(),
+            ..issue("1")
+        };
+        assert!(refusal(&closed, &[]).unwrap().contains("closed"));
+        let taken = Issue {
+            someone_else: Some("Ana".into()),
+            ..issue("1")
+        };
+        assert!(refusal(&taken, &[]).unwrap().contains("assigned to Ana"));
+        let mut card = task_from(&issue("1"));
+        assert!(refusal(&issue("1"), std::slice::from_ref(&card))
+            .unwrap()
+            .contains("already on the board"));
+        // Reopened in Linear after its card landed: it may come back.
+        card.column = Column::Done;
+        assert_eq!(refusal(&issue("1"), &[card]), None);
+    }
+
+    #[test]
+    fn reads_the_state_and_the_assignee() {
+        let node = |assignee: Value, kind: &str| {
+            parse_issue(
+                &json!({"id": "a", "identifier": "ENG-1", "assignee": assignee,
+                "state": {"name": "S", "type": kind}}),
+            )
+            .unwrap()
+        };
+        let free = node(Value::Null, "unstarted");
+        assert_eq!((free.closed, free.someone_else), (false, None));
+        assert_eq!(
+            node(json!({"name": "Me", "isMe": true}), "started").someone_else,
+            None
+        );
+        let other = node(json!({"name": "Ana", "isMe": false}), "canceled");
+        assert_eq!(
+            (other.closed, other.someone_else.as_deref()),
+            (true, Some("Ana"))
+        );
     }
 
     #[test]
@@ -373,6 +493,9 @@ mod tests {
     impl Client for Fake {
         fn list_issues(&self, _: &Tracker) -> Result<Vec<Issue>> {
             Ok(vec![issue("1"), issue("2")])
+        }
+        fn issue(&self, key: &str) -> Result<Issue> {
+            Ok(issue(key.trim_start_matches("ENG-")))
         }
         fn comment(&self, id: &str, body: &str) -> Result<()> {
             self.calls

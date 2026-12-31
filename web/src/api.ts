@@ -96,7 +96,7 @@ export type InboxRow = {
 export const totalTokens = (u: Usage) =>
   u.input_tokens + u.output_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
 
-export type Column = "backlog" | "ready" | "running" | "review" | "failed" | "done";
+export type Column = "backlog" | "ready" | "running" | "review" | "ready_for_qa" | "needs_dev" | "failed" | "done";
 
 export type Priority = 0 | 1 | 2 | 3;
 
@@ -117,7 +117,7 @@ export type Task = {
   order: number;
   createdAt: number;
   updatedAt: number;
-  source: { kind: string; externalId?: string; url?: string };
+  source: { kind: string; externalId?: string; identifier?: string; url?: string };
   branch: string | null;
   worktree: string | null;
   base: string | null;
@@ -132,9 +132,9 @@ export type Task = {
   planning: boolean;
   review: { verdict: "approve" | "changes" | "unknown"; comments: string[]; round: number } | null;
   feedback: string | null;
-  /** Notes left while it ran; they send it back to Ready when the run ends. */
+  /** Notes left while it ran; they send it back to the queue when the run ends. */
   pending?: string | null;
-  /** Paused by a person: in Ready but skipped by the worker until resumed. */
+  /** Paused by a person: in the queue but skipped by the worker until resumed. */
   paused?: boolean;
   /** The agent's session id, resumed by the next run. */
   session?: string | null;
@@ -146,9 +146,9 @@ export type Task = {
   kind: "task" | "epic";
   /** Other cards on this board that must be Done before this one runs. */
   dependsOn: string[];
-  /** 1-based position among this project's Ready cards; null off the Ready column. */
+  /** 1-based position among this project's queued cards; null when not queued. */
   queuePosition: number | null;
-  /** Ready only: the Running card holding this one back, and the files they share. Computed by the server. */
+  /** Queued only: the running card holding this one back, and the files they share. Computed by the server. */
   waitingOn?: { number: number; files: string[] } | null;
   /** The model the card ran on and why it was chosen. */
   model?: string | null;
@@ -161,6 +161,10 @@ export type Task = {
   landRetryAt?: number | null;
   /** The GitHub pull request opened for this branch, when autopilot landed it that way (omitted by the server otherwise). */
   prUrl?: string | null;
+  /** The checks of that pull request, as last seen; only in projects with [qa]. */
+  prChecks?: { head: string; state: "pending" | "passed" | "failed"; finished: number; total: number; failing: string[] } | null;
+  /** What the analysis before the first run found; only in projects with [triage]. */
+  triage?: Triage | null;
   /** The commit the card landed as, and when (ms). */
   landedSha?: string | null;
   landedAt?: number | null;
@@ -182,6 +186,16 @@ export type Task = {
     checks: { name: string; conclusion: string }[];
     checksOk: boolean;
   } | null;
+};
+
+export type Triage = {
+  fits: boolean;
+  complexity: "low" | "medium" | "high";
+  summary: string;
+  files: string[];
+  lines: number;
+  /** Why it does not fit; empty when it does. */
+  reasons: string[];
 };
 
 /** A structured question in a chat `questions` entry (`meta.questions`). */
@@ -207,6 +221,11 @@ export type AgentsInfo = {
   agents: AgentProfile[];
   review: { enabled: boolean; agent: string; maxRounds: number };
   autopilot: { queue: boolean; plan?: boolean; land: "review" | "merge" | "pr" };
+  qa?: boolean;
+  /** `[qa]` says how to test a card: it gets a Test button. */
+  qaTest?: boolean;
+  /** `[triage]`: a card is analysed before its first run. */
+  triage?: boolean;
   maxCostUsd: number;
 };
 
@@ -247,15 +266,6 @@ export type Settings = {
   minFreeGb: number;
   /** "required": a card fails unless it is isolated (container or sandbox). */
   isolation: "best-effort" | "required";
-};
-
-/** A provider and whether its key is set. The key itself never reaches the browser. */
-export type ProviderStatus = {
-  id: string;
-  name: string;
-  set: boolean;
-  /** Milliseconds since the epoch. */
-  setAt: number | null;
 };
 
 export type Hold = {
@@ -458,6 +468,13 @@ export type ProjectOverview = {
     goalEveryMinutes: number;
   } | null;
   group: { id: string; name: string; root: string | null; contextFiles: string[] } | null;
+  /** Missing on a server older than this field. */
+  flow?: {
+    delivered: number;
+    costPerDelivered: number | null;
+    stages: { stage: string; cards: number; meanMs: number }[];
+    slowest: string | null;
+  };
 };
 
 /** "Add as group": registers every repo under `root` and the group tying them together. */

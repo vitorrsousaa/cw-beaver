@@ -10,6 +10,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::board::{CheckState, PrChecks};
+
 /// One check GitHub ran on the PR (a check run or a status context).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Check {
@@ -36,6 +38,9 @@ pub struct PrStatus {
     pub state: String,
     pub mergeable: String,
     pub checks: Vec<Check>,
+    /// The commit the checks ran on.
+    #[serde(default)]
+    pub head: String,
     /// False if any check failed, errored, timed out or was cancelled; true
     /// otherwise, including when a PR has no checks at all.
     pub checks_ok: bool,
@@ -53,8 +58,8 @@ pub fn parse(json: &str) -> Result<PrStatus> {
     let checks: Vec<Check> = v["statusCheckRollup"]
         .as_array()
         .map(|rollup| {
-            rollup
-                .iter()
+            latest(rollup)
+                .into_iter()
                 .map(|c| Check {
                     name: c["name"]
                         .as_str()
@@ -83,9 +88,64 @@ pub fn parse(json: &str) -> Result<PrStatus> {
         url: str_field("url"),
         state: str_field("state"),
         mergeable: str_field("mergeable"),
+        head: str_field("headRefOid"),
         checks,
         checks_ok,
     })
+}
+
+/// The entries of a rollup without the ones a newer run of the same check
+/// replaced: a second event on the same commit runs a workflow again, and
+/// GitHub keeps both.
+fn latest(rollup: &[Value]) -> Vec<&Value> {
+    let key = |c: &Value| (c["workflowName"].clone(), c["name"].clone());
+    let at = |c: &Value| c["startedAt"].as_str().unwrap_or("").to_string();
+    rollup
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            c["name"].is_null()
+                || at(c).is_empty()
+                || !rollup
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| key(o) == key(c) && (at(o), j) > (at(c), *i))
+        })
+        .map(|(_, c)| c)
+        .collect()
+}
+
+impl PrStatus {
+    /// Where the checks stand, for a card that waits for all of them. Only a
+    /// success or a skipped check counts as passed, and a pull request with
+    /// no checks yet is still waiting.
+    pub fn progress(&self) -> PrChecks {
+        let running = |c: &Check| matches!(c.conclusion.as_str(), "" | "PENDING" | "EXPECTED");
+        let passed = |c: &Check| matches!(c.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL");
+        let pending = self.checks.iter().filter(|c| running(c)).count();
+        let mut failing: Vec<String> = self
+            .checks
+            .iter()
+            .filter(|c| !running(c) && !passed(c))
+            .map(|c| c.name.clone())
+            .collect();
+        if self.mergeable == "CONFLICTING" {
+            failing.push("conflict with the base branch".into());
+        }
+        PrChecks {
+            head: self.head.clone(),
+            state: if !failing.is_empty() {
+                CheckState::Failed
+            } else if pending > 0 || self.checks.is_empty() {
+                CheckState::Pending
+            } else {
+                CheckState::Passed
+            },
+            finished: self.checks.len() - pending,
+            total: self.checks.len(),
+            failing,
+        }
+    }
 }
 
 /// Shells out to `gh pr view <url>` for the PR's current state.
@@ -96,7 +156,7 @@ pub fn fetch(url: &str) -> Result<PrStatus> {
             "view",
             url,
             "--json",
-            "state,mergeable,statusCheckRollup,title,url",
+            "state,mergeable,statusCheckRollup,title,url,headRefOid",
         ])
         .output()
         .context("failed to run gh pr view")?;
@@ -202,6 +262,51 @@ mod tests {
         let s = parse(json).unwrap();
         assert!(s.checks.is_empty());
         assert!(s.checks_ok);
+    }
+
+    fn status(checks: &str, mergeable: &str) -> PrChecks {
+        parse(&format!(
+            r#"{{"state":"OPEN","mergeable":"{mergeable}","headRefOid":"abc","statusCheckRollup":[{checks}]}}"#
+        ))
+        .unwrap()
+        .progress()
+    }
+
+    #[test]
+    fn progress_passes_only_when_every_check_finished_well() {
+        let ok = r#"{"name":"build","conclusion":"SUCCESS"},{"name":"e2e","conclusion":"SKIPPED"}"#;
+        let p = status(ok, "MERGEABLE");
+        assert_eq!((p.state, p.finished, p.total), (CheckState::Passed, 2, 2));
+        assert_eq!(p.head, "abc");
+        let p = status(
+            &format!(r#"{ok},{{"name":"unit","conclusion":""}}"#),
+            "MERGEABLE",
+        );
+        assert_eq!((p.state, p.finished, p.total), (CheckState::Pending, 2, 3));
+        assert_eq!(status("", "MERGEABLE").state, CheckState::Pending);
+        // Anything but a success stands in the way, a new conclusion included.
+        let p = status(
+            &format!(r#"{ok},{{"name":"unit","conclusion":"ACTION_REQUIRED"}}"#),
+            "MERGEABLE",
+        );
+        assert_eq!(
+            (p.state, p.failing),
+            (CheckState::Failed, vec!["unit".to_string()])
+        );
+        assert_eq!(status(ok, "CONFLICTING").state, CheckState::Failed);
+    }
+
+    #[test]
+    fn a_newer_run_of_a_check_replaces_the_older_one() {
+        let run = |at: &str, c: &str| {
+            format!(r#"{{"name":"ci","workflowName":"CI","startedAt":"{at}","conclusion":"{c}"}}"#)
+        };
+        let (old, new) = ("2026-12-30T10:00:00Z", "2026-12-30T10:05:00Z");
+        let p = status(
+            &format!("{},{}", run(new, "SUCCESS"), run(old, "CANCELLED")),
+            "MERGEABLE",
+        );
+        assert_eq!((p.state, p.total), (CheckState::Passed, 1));
     }
 
     #[test]

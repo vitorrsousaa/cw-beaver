@@ -42,6 +42,25 @@ fn create_pr_with(dir: &Path, cmd: &str, branch: &str, title: &str, body: &str) 
         .with_context(|| format!("could not find a PR URL in gh's output: {out}"))
 }
 
+/// Adds a label to the pull request. Goes through the REST API: `gh pr edit`
+/// also asks for data some tokens cannot read.
+pub fn add_label(dir: &Path, url: &str, label: &str) -> Result<()> {
+    add_label_with(dir, "gh", url, label)
+}
+
+fn add_label_with(dir: &Path, cmd: &str, url: &str, label: &str) -> Result<()> {
+    let mut parts = url.trim_end_matches('/').rsplit('/');
+    let (Some(n), Some("pull"), Some(repo), Some(owner)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        bail!("{url} is not a pull request address");
+    };
+    let path = format!("repos/{owner}/{repo}/issues/{n}/labels");
+    let field = format!("labels[]={label}");
+    run(dir, cmd, &["api", "-X", "POST", &path, "-f", &field])?;
+    Ok(())
+}
+
 /// The pull request's state: `OPEN`, `MERGED` or `CLOSED`.
 pub fn pr_state(dir: &Path, url: &str) -> Result<String> {
     pr_state_with(dir, "gh", url)
@@ -173,6 +192,21 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
+    }
+
+    #[test]
+    fn adds_a_label_through_the_rest_api() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("log");
+        let gh = stub(d.path(), "gh", &log, "[]");
+        let gh = gh.to_str().unwrap();
+        let url = "https://github.com/acme/widget/pull/42";
+        add_label_with(d.path(), gh, url, "ephemeral-env").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "api\n-X\nPOST\nrepos/acme/widget/issues/42/labels\n-f\nlabels[]=ephemeral-env\n"
+        );
+        assert!(add_label_with(d.path(), gh, "https://github.com/acme", "x").is_err());
     }
 
     #[test]

@@ -354,6 +354,8 @@ pub fn board_snapshot(tasks: &[Task], live: &dyn Fn(&Task) -> Option<String>) ->
     let order = [
         Column::Running,
         Column::Review,
+        Column::ReadyForQa,
+        Column::NeedsDev,
         Column::Failed,
         Column::Ready,
         Column::Backlog,
@@ -384,7 +386,7 @@ pub fn board_snapshot(tasks: &[Task], live: &dyn Fn(&Task) -> Option<String>) ->
             if t.planning {
                 line.push_str(" · the planner is writing its spec");
             }
-            if let Some(r) = t.review.as_ref().filter(|_| col == Column::Review) {
+            if let Some(r) = t.review.as_ref().filter(|_| col.with_person()) {
                 line.push_str(&format!(
                     " · reviewer: {}",
                     r["verdict"].as_str().unwrap_or("?")
@@ -412,8 +414,10 @@ pub(crate) fn col_name(c: Column) -> &'static str {
     match c {
         Column::Backlog => "Backlog",
         Column::Ready => "Ready",
-        Column::Running => "Running",
+        Column::Running => "In progress",
         Column::Review => "Review",
+        Column::ReadyForQa => "Ready for QA",
+        Column::NeedsDev => "Needs a dev",
         Column::Failed => "Failed",
         Column::Done => "Done",
     }
@@ -495,8 +499,8 @@ pub fn system_prompt(
          with the person who runs it, about its board: what is running, what is stuck, what it \
          cost, and what to work on next. You read the repository to give good answers and \
          write good cards, but you never edit files: agents do the work through cards.\n\n\
-         How the board works: Backlog holds drafts. Ready is the queue; up to {max_parallel} \
-         agents take cards from its top, each in its own git worktree and branch, and the card \
+         How the board works: Backlog holds drafts. A queued card (column `ready`) waits in In \
+         progress; up to {max_parallel} agents take cards from the top of the queue, each in its own git worktree and branch, and the card \
          is done when these checks pass: {checks}. Running cards land in Review (the person \
          merges or sends it back) or Failed. The planner can turn a rough Backlog card into a \
          spec. Agent roles for cards: {roles}\n\n\
@@ -518,7 +522,7 @@ pub fn system_prompt(
          the file; you never do.\n\
          `kind` is `task` (default) or `epic`; `parent` and `dependsOn` name an existing card id \
          or the exact title of a card created earlier in the same answer.\n\
-         Priority goes from 0 (P0, urgent) to 3 (P3, low); agents take Ready cards by \
+         Priority goes from 0 (P0, urgent) to 3 (P3, low); agents take queued cards by \
          priority, then from the top. Leave it out unless the person gives one.\n\
          Tell a scoped task from a product-sized request. A scoped task fits one agent run: \
          create it as a card. A product-sized request (a new product, a new feature area, an \
@@ -526,10 +530,10 @@ pub fn system_prompt(
          not become one big spec: either (a) create one card in Backlog and follow it with a \
          `plan` action for it, so the planner splits it, or (b) create an epic \
          (`kind: epic`, in Backlog) and its child cards with `parent` set to the epic's title, \
-         ordering them with `dependsOn`. Never put one big spec in Ready. An epic never runs \
-         and is never in Ready.\n\
+         ordering them with `dependsOn`. Never queue one big spec. An epic never runs \
+         and is never queued.\n\
          {setup}{brief_block}\
-         Only act when the person asks for it or agrees. Put new cards in Ready only when they \
+         Only act when the person asks for it or agrees. Queue new cards only when they \
          ask for the work to start. A card's title is one imperative line under 70 characters. \
          Its body is a full spec, because an agent works from it alone. {spec}\n\
          Write at most 8 cards per answer, each sized for one agent run (split bigger work \
@@ -671,7 +675,7 @@ mod tests {
         assert!(p.contains("product-sized"));
         assert!(p.contains("`plan` action"));
         assert!(p.contains("kind: epic"));
-        assert!(p.contains("Never put one big spec in Ready"));
+        assert!(p.contains("Never queue one big spec"));
         assert!(p.contains("\"dependsOn\": []"));
     }
 
@@ -824,7 +828,7 @@ mod tests {
         let mut r = Task::new("demo", "Add tests", "", Column::Running, 2.0);
         r.attempts = 1;
         let s = board_snapshot(&[t, r], &|_| Some("→ Edit src/a.rs".into()));
-        assert!(s.find("## Running (1)").unwrap() < s.find("## Backlog (1)").unwrap());
+        assert!(s.find("## In progress (1)").unwrap() < s.find("## Backlog (1)").unwrap());
         assert!(s.contains("Fix login · agent web\n  In src/auth.rs"));
         assert!(s.contains("now: → Edit src/a.rs"));
     }

@@ -245,6 +245,112 @@ fn a_missing_check_command_fails_at_once() {
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
 }
 
+/// A repo like [`setup`]'s whose beaver.toml also has `setup = [<command>]`.
+fn setup_with_prepare(script: &str, command: &str) -> tempfile::TempDir {
+    let d = setup(script);
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("beaver.toml")).unwrap();
+    std::fs::write(
+        repo.join("beaver.toml"),
+        format!("setup = [\"{command}\"]\n{toml}"),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "echo deps > .gitignore && git add -A && git commit -qm prepare",
+    );
+    d
+}
+
+#[test]
+fn setup_prepares_the_worktree_before_the_agent_starts() {
+    let d = setup_with_prepare(
+        &format!("#!/bin/sh\ntest -f deps && echo fixed > done.txt\necho '{RESULT}'\n"),
+        "echo ready > deps",
+    );
+    let repo = d.path().join("repo");
+    let out = Command::new(env!("CARGO_BIN_EXE_beaver"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("status:   passed"), "{stdout}");
+    assert!(stdout.contains("attempts: 1"), "{stdout}");
+    // It ran in the card's worktree, not in the person's checkout.
+    assert!(!repo.join("deps").exists());
+    let runs = sh(&repo, "cat .beaver/runs/*.jsonl");
+    assert!(runs.contains("\"event\":\"setup\""), "{runs}");
+}
+
+#[test]
+fn a_failed_setup_stops_the_run_before_the_agent_is_called() {
+    let d = setup_with_prepare(
+        "#!/bin/sh\necho called >> \"$FAKE_LOG\"\n",
+        "echo 'error: no registry token'; exit 1",
+    );
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_beaver"))
+        .args(["run", "anything"])
+        .current_dir(d.path().join("repo"))
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("setup failed"), "{stdout}");
+    assert!(stdout.contains("no registry token"), "{stdout}");
+    assert!(!log.exists(), "the agent must not start");
+}
+
+#[test]
+fn a_gate_sends_the_change_back_before_the_checks_run() {
+    // The first call also litters the repo; the resumed one cleans it up.
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n---\\n' \"$*\" >> \"$FAKE_LOG\"\necho fixed > done.txt\n\
+         case \"$*\" in *--resume*) rm litter.txt ;; *) echo x > litter.txt ;; esac\n\
+         echo '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("beaver.toml")).unwrap();
+    std::fs::write(
+        repo.join("beaver.toml"),
+        format!("{toml}[gates]\nallow = [\"done.txt\"]\n"),
+    )
+    .unwrap();
+    sh(&repo, "git commit -qam gates");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_beaver"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("status:   passed"), "{stdout}");
+    assert!(stdout.contains("attempts: 2"), "{stdout}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = calls.split("---\n").collect();
+    assert!(calls[0].contains("change only files under: done.txt"));
+    assert!(calls[1].contains("gate: scope") && calls[1].contains("litter.txt: outside"));
+    // A failed gate is not followed by the checks; a passed one is.
+    let runs = sh(&repo, "cat .beaver/runs/*.jsonl");
+    let ran: Vec<usize> = runs
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["event"] == "attempt")
+        .map(|e| e["checks"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(ran, [5, 6]);
+    assert_eq!(
+        sh(
+            &repo,
+            "git show --name-only --format= beaver/make-done-txt-say-fixed"
+        ),
+        "done.txt"
+    );
+}
+
 #[test]
 fn sandbox_reaches_the_agent_as_settings() {
     let d = setup(&format!(
